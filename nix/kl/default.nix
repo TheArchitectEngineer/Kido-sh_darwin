@@ -30,6 +30,62 @@ let
         libiconv = darwin.iconvArm64eBuild;
         inherit (pkgs) libxml2;
       };
+      libxslt = pkgs.callPackage ./libxslt.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        libz = darwin.libzDylibArm64Build;
+        libiconv = darwin.iconvArm64eBuild;
+        klLibxml2 = libxml2;
+        inherit (pkgs) libxslt;
+      };
+      libarchive = pkgs.callPackage ./libarchive.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        libz = darwin.libzDylibArm64Build;
+        zlibDev = pkgs.zlib.dev;
+        libbz2 = darwin.libbz2DylibArm64eBuild;
+        bzip2Dev = pkgs.bzip2.dev;
+        liblzma = darwin.liblzmaDylibArm64eBuild;
+        xzDev = pkgs.xz.dev;
+        libiconv = darwin.iconvArm64eBuild;
+        expat = darwin.expatArm64eBuild;
+        libressl = darwin.libresslArm64eBuild;
+        inherit (pkgs) libarchive;
+      };
+      libpcre2 = pkgs.callPackage ./libpcre2.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        inherit (pkgs) pcre2;
+      };
+      libpcre = pkgs.callPackage ./libpcre.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        inherit (pkgs) pcre;
+      };
+      libpcap = pkgs.callPackage ./libpcap.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        inherit (pkgs) libpcap;
+      };
+      libxar = pkgs.callPackage ./libxar.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        libz = darwin.libzDylibArm64Build;
+        zlibDev = pkgs.zlib.dev;
+        libbz2 = darwin.libbz2DylibArm64eBuild;
+        bzip2Dev = pkgs.bzip2.dev;
+        liblzma = darwin.liblzmaDylibArm64eBuild;
+        xzDev = pkgs.xz.dev;
+        libiconv = darwin.iconvArm64eBuild;
+        libressl = darwin.libresslArm64eBuild;
+        klLibxml2 = libxml2;
+        inherit (pkgs) xar;
+      };
+      libpam = pkgs.callPackage ./libpam.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        inherit (pkgs) openpam;
+      };
       python3 = pkgs.callPackage ./python3.nix {
         inherit darwinCrossToolchain nativeLd appleSdk arch;
         libSystem = darwin.libSystemArm64Build;
@@ -60,14 +116,41 @@ let
       standard = pkgs.callPackage ./standard.nix {
         inherit darwinCrossToolchain arch libffi libxml2 python3;
       };
-      packagesList = [ libffi libxml2 python3 swiftRuntime standard ];
+      packagesList = [
+        libffi
+        libxml2
+        libxslt
+        libarchive
+        libpcre2
+        libpcre
+        libpcap
+        libxar
+        libpam
+        python3
+        swiftRuntime
+        standard
+      ];
       catalogJson = builtins.toJSON {
         inherit arch;
         packages = map (p: p.kl // { dir = "packages/${p.kl.name}"; }) packagesList;
       };
       all = pkgs.runCommand "kido-kl-all-${arch}" {
         passthru = {
-          inherit arch libffi libxml2 python3 swiftRuntime standard;
+          inherit
+            arch
+            libffi
+            libxml2
+            libxslt
+            libarchive
+            libpcre2
+            libpcre
+            libpcap
+            libxar
+            libpam
+            python3
+            swiftRuntime
+            standard
+            ;
         };
       } ''
         mkdir -p "$out/packages"
@@ -81,7 +164,21 @@ EOF
       '';
     in
     {
-      inherit libffi libxml2 python3 swiftRuntime standard all;
+      inherit
+        libffi
+        libxml2
+        libxslt
+        libarchive
+        libpcre2
+        libpcre
+        libpcap
+        libxar
+        libpam
+        python3
+        swiftRuntime
+        standard
+        all
+        ;
     };
 in
 {

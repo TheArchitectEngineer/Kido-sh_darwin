@@ -183,6 +183,13 @@ and is enforced against a strictly permissive SPDX allowlist at build time.
 |---|---|---|---|
 | libffi | 3.5.2 | `MIT` | /usr/lib/libffi.dylib |
 | libxml2 | 2.15.3 | `MIT` | /usr/lib/libxml2.2.dylib, /usr/lib/libxml2.dylib |
+| libxslt | 1.1.45 | `MIT` | /usr/lib/libxslt.1.dylib, /usr/lib/libxslt.dylib, /usr/lib/libexslt.0.dylib, /usr/lib/libexslt.dylib |
+| libarchive | 3.8.8 | `BSD-2-Clause` | /usr/lib/libarchive.2.dylib, /usr/lib/libarchive.dylib |
+| libpcre2 | 10.46 | `BSD-3-Clause` | /usr/lib/libpcre2-8.0.dylib, /usr/lib/libpcre2-8.dylib, /usr/lib/libpcre2-posix.3.dylib, /usr/lib/libpcre2-posix.dylib |
+| libpcre | 8.45 | `BSD-3-Clause` | /usr/lib/libpcre.0.dylib, /usr/lib/libpcre.dylib, /usr/lib/libpcreposix.0.dylib, /usr/lib/libpcreposix.dylib |
+| libpcap | 1.10.6 | `BSD-3-Clause` | /usr/lib/libpcap.A.dylib, /usr/lib/libpcap.dylib |
+| libxar | 501 | `BSD-3-Clause` | /usr/lib/libxar.1.dylib, /usr/lib/libxar.dylib |
+| libpam | 20230627 | `BSD-3-Clause` | /usr/lib/libpam.2.dylib, /usr/lib/libpam.dylib |
 | python3 | 3.13.14 | `PSF-2.0` (bundled modules: `MIT` expat, `BSD-2-Clause` mpdecimal, `Apache-2.0` HACL*) | /usr/bin/python3, /usr/bin/python3.13, /usr/lib/python3.13 |
 | swift-runtime | 5.10.1 | `Apache-2.0 WITH Swift-exception`, `Apache-2.0 WITH LLVM-exception` | /usr/lib/swift/libswiftCore.dylib, libswiftSwiftOnoneSupport.dylib, libswift_Concurrency.dylib, libswiftDarwin.dylib, libswift_RegexParser.dylib, libswift_StringProcessing.dylib, libswiftRegexBuilder.dylib, libswiftObservation.dylib, libswiftDistributed.dylib |
 | standard | 1.0.0 | `Apache-2.0` | /usr/share/kl/packages/standard.json (meta-package depending on libffi, libxml2, python3) |
