@@ -425,7 +425,7 @@ let
       purpose = "LIBRARY";
       downloadLocation = "https://github.com/kido-sh/darwin";
       supplier = "Organization: The kido authors";
-      where = "/usr/lib/libdtrace.dylib, /System/Library/Frameworks/{QuartzCore,Carbon,Cocoa}.framework";
+      where = "/usr/lib/libdtrace.dylib, /usr/bin/security, /System/Library/Frameworks/{QuartzCore,Carbon,Cocoa}.framework";
     }
     {
       name = "libxcselect";

@@ -83,6 +83,38 @@ stdenv.mkDerivation {
       ln -sf "Versions/Current/$fw" "$fwdir/$fw"
     done
 
+    mkdir -p "$out/usr/bin"
+    cat > "$out/usr/bin/security" <<'SH'
+#!/bin/sh
+cmd="''${1:-}"
+shift 2>/dev/null || true
+case "$cmd" in
+  export|find-certificate)
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+        out="$2"
+        shift 2
+        continue
+      fi
+      shift
+    done
+    if [ ! -r /etc/ssl/cert.pem ]; then
+      echo "security: /etc/ssl/cert.pem not found" >&2
+      exit 1
+    fi
+    if [ -n "$out" ]; then
+      exec cp /etc/ssl/cert.pem "$out"
+    else
+      exec cat /etc/ssl/cert.pem
+    fi
+    ;;
+esac
+echo "security: unsupported command '$cmd'" >&2
+exit 1
+SH
+    chmod 0755 "$out/usr/bin/security"
+
     runHook postInstall
   '';
 
