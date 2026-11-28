@@ -58,6 +58,8 @@
         kl-libpam = kl.arm64.libpam;
         kl-python3 = kl.arm64.python3;
         kl-swift-runtime = kl.arm64.swiftRuntime;
+        kl-accelerate = kl.arm64.accelerate;
+        kl-darwin-sdk = kl.arm64.darwinSdk;
         kl-standard = kl.arm64.standard;
         kl-all = kl.arm64.all;
         kl-arm64e-libffi = kl.arm64e.libffi;
@@ -71,6 +73,8 @@
         kl-arm64e-libpam = kl.arm64e.libpam;
         kl-arm64e-python3 = kl.arm64e.python3;
         kl-arm64e-swift-runtime = kl.arm64e.swiftRuntime;
+        kl-arm64e-accelerate = kl.arm64e.accelerate;
+        kl-arm64e-darwin-sdk = kl.arm64e.darwinSdk;
         kl-arm64e-standard = kl.arm64e.standard;
         kl-arm64e-all = kl.arm64e.all;
       };

@@ -192,6 +192,8 @@ and is enforced against a strictly permissive SPDX allowlist at build time.
 | libpam | 20230627 | `BSD-3-Clause` | /usr/lib/libpam.2.dylib, /usr/lib/libpam.dylib |
 | python3 | 3.13.14 | `PSF-2.0` (bundled modules: `MIT` expat, `BSD-2-Clause` mpdecimal, `Apache-2.0` HACL*) | /usr/bin/python3, /usr/bin/python3.13, /usr/lib/python3.13 |
 | swift-runtime | 5.10.1 | `Apache-2.0 WITH Swift-exception`, `Apache-2.0 WITH LLVM-exception` | /usr/lib/swift/libswiftCore.dylib, libswiftSwiftOnoneSupport.dylib, libswift_Concurrency.dylib, libswiftDarwin.dylib, libswift_RegexParser.dylib, libswift_StringProcessing.dylib, libswiftRegexBuilder.dylib, libswiftObservation.dylib, libswiftDistributed.dylib |
+| accelerate | 0.3.33 | `BSD-3-Clause` (OpenBLAS, Netlib CLAPACK 3.2.1), `Apache-2.0` (BNNS, vDSP, vForce, f2c runtime) | /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate |
+| darwin-sdk | 26.5 | `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Apache-2.0 WITH Swift-exception`, `APSL-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MIT`, `MPL-2.0`, `Zlib` | /usr/share/darwin-sdk/MacOSX.sdk, /usr/bin/xcrun, /usr/bin/xcode-select |
 | standard | 1.0.0 | `Apache-2.0` | /usr/share/kl/packages/standard.json (meta-package depending on libffi, libxml2, python3) |
 
 ## Removed, not relicensed

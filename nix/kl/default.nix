@@ -113,6 +113,43 @@ let
         libz = darwin.libzDylibArm64Build;
         zlibDev = pkgs.zlib.dev;
       };
+      accelerate = pkgs.callPackage ./accelerate.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        inherit (pkgs) openblas;
+      };
+      darwinSdk = pkgs.callPackage ./darwin-sdk.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        libobjc = darwin.libobjcArm64Build;
+        libcxxDylib = darwin.libcxxDylibArm64Build;
+        libcxxabiDylib = darwin.libcxxabiDylibArm64Build;
+        foundation = darwin.foundationArm64Build;
+        metal = darwin.metalArm64Build;
+        security = darwin.securityArm64Build;
+        systemConfiguration = darwin.systemConfigurationArm64Build;
+        coreServices = darwin.coreServicesArm64Build;
+        baseSystem = darwin.splitBaseSystemArm64VirtMinimalRelease;
+        libz = darwin.libzDylibArm64Build;
+        zlibDev = pkgs.zlib.dev;
+        libbz2 = darwin.libbz2DylibArm64eBuild;
+        bzip2Dev = pkgs.bzip2.dev;
+        liblzma = darwin.liblzmaDylibArm64eBuild;
+        xzDev = pkgs.xz.dev;
+        libiconv = darwin.iconvArm64eBuild;
+        expat = darwin.expatArm64eBuild;
+        sqlite = darwin.sqliteDylibArm64eBuild;
+        libedit = darwin.libeditArm64Build;
+        ncurses = darwin.ncursesDylibArm64Build;
+        libressl = darwin.libresslArm64eBuild;
+        curl = darwin.curlArm64Build;
+        nghttp2 = darwin.nghttp2Arm64eBuild;
+        libutil = darwin.libutilArm64eBuild;
+        xcselect = darwin.xcselectArm64eBuild;
+        klAccelerate = accelerate;
+        klLibffi = libffi;
+        klLibxml2 = libxml2;
+      };
       standard = pkgs.callPackage ./standard.nix {
         inherit darwinCrossToolchain arch libffi libxml2 python3;
       };
@@ -128,6 +165,8 @@ let
         libpam
         python3
         swiftRuntime
+        accelerate
+        darwinSdk
         standard
       ];
       catalogJson = builtins.toJSON {
@@ -149,6 +188,8 @@ let
             libpam
             python3
             swiftRuntime
+            accelerate
+            darwinSdk
             standard
             ;
         };
@@ -176,6 +217,8 @@ EOF
         libpam
         python3
         swiftRuntime
+        accelerate
+        darwinSdk
         standard
         all
         ;

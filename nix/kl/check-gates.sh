@@ -88,7 +88,7 @@ spdx_err=$(SPDX_EXPR="$LICENSE_EXPR" LC_ALL=C awk '
       print "invalid characters in SPDX expression";
       exit 1;
     }
-    split("Apache-2.0 MIT BSD-2-Clause BSD-2-Clause-FreeBSD BSD-3-Clause 0BSD PSF-2.0 Zlib ISC blessing LicenseRef-Public-Domain", base_arr, " ");
+    split("Apache-2.0 MIT BSD-2-Clause BSD-2-Clause-FreeBSD BSD-3-Clause 0BSD PSF-2.0 Zlib ISC blessing LicenseRef-Public-Domain APSL-2.0 MPL-2.0", base_arr, " ");
     for (i in base_arr) allowed_base[base_arr[i]] = 1;
     split("LLVM-exception Swift-exception", exc_arr, " ");
     for (i in exc_arr) allowed_exc[exc_arr[i]] = 1;
