@@ -142,6 +142,18 @@ if(PUREDARWIN_ARM64 OR PUREDARWIN_ARM32 OR PUREDARWIN_RISCV64)
             _fegetexceptflag _fesetround __FE_DFL_ENV __FE_DFL_DISABLE_DENORMS_ENV
             ___fpclassifyl ___isfinited ___isfinitel ___isinfd ___isinfl
             ___isnand ___isnanl ___isnormald ___isnormall ___signbitd ___signbitl)
+        foreach(_simd_fn
+            acos acosh asin asinh atan atan2 atanh cbrt ceil cos cosh erf erfc
+            exp exp10 exp2 expm1 floor fmod hypot lgamma log log10 log1p log2
+            nextafter pow remainder rint round sin sinh tan tanh tgamma trunc)
+            foreach(_simd_w f2 f4 f8 f16 d2 d4 d8)
+                list(APPEND _libsystem_export_lines "__simd_${_simd_fn}_${_simd_w}")
+            endforeach()
+        endforeach()
+        foreach(_simd_w f2 f4 d2 d4)
+            list(APPEND _libsystem_export_lines "__simd_fma_${_simd_w}")
+            list(APPEND _libsystem_export_lines "__simd_sincos_${_simd_w}")
+        endforeach()
     endif()
     set(_libsystem_exports_for_link ${CMAKE_CURRENT_BINARY_DIR}/libSystem.arm64.exports)
     file(WRITE ${_libsystem_exports_for_link} "")
