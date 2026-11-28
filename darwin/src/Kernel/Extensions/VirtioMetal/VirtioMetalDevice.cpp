@@ -54,36 +54,142 @@ mmioRead64(volatile uint8_t *base, unsigned off)
     return lo | (hi << 32);
 }
 
+void
+VirtioMetalDevice::refreshDeviceConfigLocked()
+{
+    volatile uint8_t *cfg = fTransport.deviceConfig();
+    uint32_t cfgLen = fTransport.deviceConfigLength();
+    if (!cfg || cfgLen < KMTL_DEV_CFG_V1_LEN)
+        return;
+
+    fConfig.magic                            = mmioRead32(cfg, offsetof(struct kmtl_device_config, magic));
+    fConfig.version                          = mmioRead32(cfg, offsetof(struct kmtl_device_config, version));
+    fConfig.host_page_size                   = mmioRead32(cfg, offsetof(struct kmtl_device_config, host_page_size));
+    fConfig.flags                            = mmioRead32(cfg, offsetof(struct kmtl_device_config, flags));
+    fConfig.max_buffer_length                = mmioRead64(cfg, offsetof(struct kmtl_device_config, max_buffer_length));
+    fConfig.recommended_max_working_set_size = mmioRead64(cfg, offsetof(struct kmtl_device_config, recommended_max_working_set_size));
+    fConfig.shm_aperture_bytes               = mmioRead64(cfg, offsetof(struct kmtl_device_config, shm_aperture_bytes));
+    fConfig.max_threads_per_threadgroup[0]   = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_threads_per_threadgroup) + 0);
+    fConfig.max_threads_per_threadgroup[1]   = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_threads_per_threadgroup) + 4);
+    fConfig.max_threads_per_threadgroup[2]   = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_threads_per_threadgroup) + 8);
+    fConfig.max_threadgroup_memory_length    = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_threadgroup_memory_length));
+    fConfig.registry_id                      = mmioRead64(cfg, offsetof(struct kmtl_device_config, registry_id));
+
+    if (cfgLen >= KMTL_DEV_CFG_LEN) {
+        fConfig.topology_epoch = mmioRead64(cfg, offsetof(struct kmtl_device_config, topology_epoch));
+        fConfig.active_devices = mmioRead32(cfg, offsetof(struct kmtl_device_config, active_devices));
+        fConfig.max_slots      = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_slots));
+    } else {
+        fConfig.topology_epoch = 0;
+        fConfig.active_devices = 1;
+        fConfig.max_slots      = 1;
+    }
+    __atomic_store_n(&fActiveDevices, fConfig.active_devices, __ATOMIC_RELEASE);
+}
+
 bool
 VirtioMetalDevice::readDeviceConfig()
 {
     volatile uint8_t *cfg = fTransport.deviceConfig();
-    if (!cfg || fTransport.deviceConfigLength() < sizeof(struct kmtl_device_config)) {
+    if (!cfg || fTransport.deviceConfigLength() < KMTL_DEV_CFG_V1_LEN) {
         IOLog("VirtioMetal: missing or truncated device config (%u bytes)\n",
               fTransport.deviceConfigLength());
         return false;
     }
 
     bzero(&fConfig, sizeof(fConfig));
-    fConfig.magic                           = mmioRead32(cfg, offsetof(struct kmtl_device_config, magic));
-    fConfig.version                         = mmioRead32(cfg, offsetof(struct kmtl_device_config, version));
-    fConfig.host_page_size                  = mmioRead32(cfg, offsetof(struct kmtl_device_config, host_page_size));
-    fConfig.flags                           = mmioRead32(cfg, offsetof(struct kmtl_device_config, flags));
-    fConfig.max_buffer_length               = mmioRead64(cfg, offsetof(struct kmtl_device_config, max_buffer_length));
-    fConfig.recommended_max_working_set_size = mmioRead64(cfg, offsetof(struct kmtl_device_config, recommended_max_working_set_size));
-    fConfig.shm_aperture_bytes              = mmioRead64(cfg, offsetof(struct kmtl_device_config, shm_aperture_bytes));
-    fConfig.max_threads_per_threadgroup[0]  = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_threads_per_threadgroup) + 0);
-    fConfig.max_threads_per_threadgroup[1]  = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_threads_per_threadgroup) + 4);
-    fConfig.max_threads_per_threadgroup[2]  = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_threads_per_threadgroup) + 8);
-    fConfig.max_threadgroup_memory_length   = mmioRead32(cfg, offsetof(struct kmtl_device_config, max_threadgroup_memory_length));
-    fConfig.registry_id                     = mmioRead64(cfg, offsetof(struct kmtl_device_config, registry_id));
+    refreshDeviceConfigLocked();
 
     if (fConfig.magic != KMTL_MAGIC || fConfig.version != KMTL_PROTO_VERSION) {
         IOLog("VirtioMetal: bad device config magic=0x%x version=%u (expected 0x%x v%u)\n",
               fConfig.magic, fConfig.version, KMTL_MAGIC, KMTL_PROTO_VERSION);
         return false;
     }
+    __atomic_store_n(&fTopologyEpoch, fConfig.topology_epoch, __ATOMIC_RELEASE);
     return true;
+}
+
+void
+VirtioMetalDevice::handleConfigChangeLocked()
+{
+    if (fDead)
+        return;
+    refreshDeviceConfigLocked();
+    uint64_t nextEpoch = fConfig.topology_epoch;
+    uint64_t curEpoch = __atomic_load_n(&fTopologyEpoch, __ATOMIC_RELAXED);
+    if (nextEpoch <= curEpoch)
+        nextEpoch = curEpoch + 1;
+    __atomic_store_n(&fTopologyEpoch, nextEpoch, __ATOMIC_RELEASE);
+    IOLockWakeup(fLock, &fTopologyEpoch, /*oneThread=*/false);
+}
+
+uint64_t
+VirtioMetalDevice::topologyEpoch() const
+{
+    return __atomic_load_n(&fTopologyEpoch, __ATOMIC_ACQUIRE);
+}
+
+uint32_t
+VirtioMetalDevice::activeDevices() const
+{
+    return __atomic_load_n(&fActiveDevices, __ATOMIC_ACQUIRE);
+}
+
+IOReturn
+VirtioMetalDevice::waitForTopologyChange(uint64_t lastSeenEpoch, uint32_t timeoutMs,
+                                         uint64_t *outEpoch, uint32_t *outActive)
+{
+    if (!fLock)
+        return kIOReturnNotReady;
+    if (timeoutMs > 60000u)
+        timeoutMs = 60000u;
+
+    AbsoluteTime deadline = 0;
+    if (timeoutMs > 0)
+        clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+
+    IOLockLock(fLock);
+    refreshDeviceConfigLocked();
+    if (fConfig.topology_epoch > __atomic_load_n(&fTopologyEpoch, __ATOMIC_RELAXED))
+        __atomic_store_n(&fTopologyEpoch, fConfig.topology_epoch, __ATOMIC_RELEASE);
+
+    IOReturn ret = kIOReturnSuccess;
+    while (!fDead && __atomic_load_n(&fTopologyEpoch, __ATOMIC_ACQUIRE) <= lastSeenEpoch) {
+        if (timeoutMs == 0) {
+            ret = kIOReturnTimeout;
+            break;
+        }
+        AbsoluteTime now;
+        clock_get_uptime(&now);
+        if (now >= deadline) {
+            ret = kIOReturnTimeout;
+            break;
+        }
+        AbsoluteTime slice;
+        clock_interval_to_deadline(250u, kMillisecondScale, &slice);
+        if (slice > deadline)
+            slice = deadline;
+
+        int waitRes = IOLockSleepDeadline(fLock, &fTopologyEpoch, slice, THREAD_ABORTSAFE);
+        if (waitRes == THREAD_INTERRUPTED) {
+            ret = kIOReturnAborted;
+            break;
+        }
+        if (waitRes == THREAD_TIMED_OUT) {
+            refreshDeviceConfigLocked();
+            if (fConfig.topology_epoch > __atomic_load_n(&fTopologyEpoch, __ATOMIC_RELAXED))
+                __atomic_store_n(&fTopologyEpoch, fConfig.topology_epoch, __ATOMIC_RELEASE);
+        }
+    }
+
+    if (fDead && ret == kIOReturnSuccess)
+        ret = kIOReturnNotReady;
+    if (outEpoch)
+        *outEpoch = __atomic_load_n(&fTopologyEpoch, __ATOMIC_ACQUIRE);
+    if (outActive)
+        *outActive = __atomic_load_n(&fActiveDevices, __ATOMIC_ACQUIRE);
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 bool
@@ -120,10 +226,14 @@ VirtioMetalDevice::start(IOService *provider)
 
     if (!fTransport.sharedMemoryRegion(KMTL_SHM_REGION_ID, &fShmPhys, &fShmLength) ||
         fShmPhys == 0 || fShmLength == 0) {
-        IOLog("VirtioMetal: missing shared memory region %u\n", KMTL_SHM_REGION_ID);
-        fTransport.detach();
-        fPCIDevice->close(this);
-        return false;
+        if (!isMultiDevice()) {
+            IOLog("VirtioMetal: missing shared memory region %u\n", KMTL_SHM_REGION_ID);
+            fTransport.detach();
+            fPCIDevice->close(this);
+            return false;
+        }
+        fShmPhys = 0;
+        fShmLength = 0;
     }
 
     uint32_t features = fTransport.deviceFeatures(0) & VIRTIO_RING_F_INDIRECT_DESC;
@@ -152,49 +262,55 @@ void
 VirtioMetalDevice::publishAcceleratorProperties()
 {
     char modelBuf[sizeof(((struct kmtl_device_info *)0)->name)];
-    strlcpy(modelBuf, "VirtioMetal GPU", sizeof(modelBuf));
+    bool dormant = isMultiDevice() && activeDevices() == 0;
+    strlcpy(modelBuf, dormant ? "VirtioMetal (dormant)" : "VirtioMetal GPU", sizeof(modelBuf));
     uint32_t vendorId = 0;
-    uint64_t workingSet = fConfig.recommended_max_working_set_size ?
-        fConfig.recommended_max_working_set_size : fShmLength;
+    uint64_t workingSet = dormant ? 0 : (fConfig.recommended_max_working_set_size ?
+        fConfig.recommended_max_working_set_size : fShmLength);
 
-    IOBufferMemoryDescriptor *infoMem = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, kIODirectionIn, sizeof(struct kmtl_device_info), PAGE_SIZE);
-    if (infoMem) {
-        if (infoMem->prepare(kIODirectionIn) == kIOReturnSuccess) {
-            struct kmtl_req_hdr req;
-            struct kmtl_resp_hdr resp;
-            bzero(&req, sizeof(req));
-            bzero(&resp, sizeof(resp));
-            req.magic   = KMTL_MAGIC;
-            req.version = KMTL_PROTO_VERSION;
-            req.opcode  = KMTL_OP_GET_DEVICE_INFO;
+    if (!dormant) {
+        IOBufferMemoryDescriptor *infoMem = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionIn, sizeof(struct kmtl_device_info), PAGE_SIZE);
+        if (infoMem) {
+            if (infoMem->prepare(kIODirectionIn) == kIOReturnSuccess) {
+                struct kmtl_req_hdr req;
+                struct kmtl_resp_hdr resp;
+                bzero(&req, sizeof(req));
+                bzero(&resp, sizeof(resp));
+                req.magic   = KMTL_MAGIC;
+                req.version = KMTL_PROTO_VERSION;
+                req.opcode  = KMTL_OP_GET_DEVICE_INFO;
 
-            bool dmaActive = false;
-            IOReturn kr = submitRPC(&req, NULL, 0, &resp, infoMem,
-                                    (uint32_t)sizeof(struct kmtl_device_info), &dmaActive);
-            if (kr == kIOReturnSuccess && resp.status == KMTL_OK &&
-                resp.extra_len >= sizeof(struct kmtl_device_info)) {
-                struct kmtl_device_info devInfo;
-                memcpy(&devInfo, infoMem->getBytesNoCopy(), sizeof(devInfo));
-                devInfo.name[sizeof(devInfo.name) - 1] = '\0';
-                if (devInfo.name[0] != '\0')
-                    strlcpy(modelBuf, devInfo.name, sizeof(modelBuf));
-                if (devInfo.recommended_max_working_set_size > 0)
-                    workingSet = devInfo.recommended_max_working_set_size;
-                if (strncmp(modelBuf, "Apple ", 6) == 0) {
-                    vendorId = 0x106bu;
-                } else {
-                    uint64_t hi = devInfo.registry_id >> 32;
-                    if (hi > 0x00ffu && hi <= 0xffffu)
-                        vendorId = (uint32_t)hi;
+                bool dmaActive = false;
+                IOReturn kr = submitRPC(&req, NULL, 0, &resp, infoMem,
+                                        (uint32_t)sizeof(struct kmtl_device_info), &dmaActive);
+                if (kr == kIOReturnSuccess && resp.status == KMTL_OK &&
+                    resp.extra_len >= sizeof(struct kmtl_device_info)) {
+                    struct kmtl_device_info devInfo;
+                    memcpy(&devInfo, infoMem->getBytesNoCopy(), sizeof(devInfo));
+                    devInfo.name[sizeof(devInfo.name) - 1] = '\0';
+                    if (devInfo.name[0] != '\0')
+                        strlcpy(modelBuf, devInfo.name, sizeof(modelBuf));
+                    if (devInfo.recommended_max_working_set_size > 0)
+                        workingSet = devInfo.recommended_max_working_set_size;
+                    if (strncmp(modelBuf, "Apple ", 6) == 0) {
+                        vendorId = 0x106bu;
+                    } else {
+                        uint64_t hi = devInfo.registry_id >> 32;
+                        if (hi > 0x00ffu && hi <= 0xffffu)
+                            vendorId = (uint32_t)hi;
+                    }
+                } else if (kr == kIOReturnSuccess && resp.status == KMTL_ERR_NOENT) {
+                    strlcpy(modelBuf, "VirtioMetal (dormant)", sizeof(modelBuf));
+                    workingSet = 0;
                 }
-            }
-            if (!dmaActive) {
-                infoMem->complete(kIODirectionIn);
+                if (!dmaActive) {
+                    infoMem->complete(kIODirectionIn);
+                    infoMem->release();
+                }
+            } else {
                 infoMem->release();
             }
-        } else {
-            infoMem->release();
         }
     }
 
@@ -205,6 +321,9 @@ VirtioMetalDevice::publishAcceleratorProperties()
     setProperty("model", modelBuf);
     setProperty("IOName", modelBuf);
     setProperty("MetalPluginName", "KidoMetal");
+    setProperty("VirtioMetalMultiDevice", isMultiDevice());
+    setProperty("VirtioMetalActiveDevices", (uint64_t)activeDevices(), 32);
+    setProperty("VirtioMetalTopologyEpoch", topologyEpoch(), 64);
     if (vendorId != 0)
         setProperty("vendor-id", &vendorId, sizeof(vendorId));
 
@@ -357,10 +476,14 @@ VirtioMetalDevice::interruptOccurred(IOInterruptEventSource *source, int)
         source->disable();
         return;
     }
-    if (!(fTransport.readIsr() & 1))
+    uint8_t isr = fTransport.readIsr();
+    if (!isr)
         return;
     IOLockLock(fLock);
-    drainLocked();
+    if (isr & 1u)
+        drainLocked();
+    if (isr & 2u)
+        handleConfigChangeLocked();
     IOLockUnlock(fLock);
 }
 
@@ -412,6 +535,7 @@ VirtioMetalDevice::failLocked(bool broken)
         IOLockWakeup(fLock, &fSlots[i], false);
     IOLockWakeup(fLock, &fFreeSlots, false);
     IOLockWakeup(fLock, &fCmdQueue, false);
+    IOLockWakeup(fLock, &fTopologyEpoch, false);
 }
 
 bool

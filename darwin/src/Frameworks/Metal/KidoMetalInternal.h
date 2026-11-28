@@ -14,8 +14,6 @@
 #include "kmtl_proto.h"
 
 #define KMTL_EXPORT __attribute__((visibility("default")))
-#define KMTL_UC_SELECTOR_MAP_BUFFER   1u
-#define KMTL_UC_SELECTOR_UNMAP_BUFFER 2u
 
 /* --- Apple Metal ABI structs & enums (verified against macOS 26.5 SDK) --- */
 
@@ -613,17 +611,54 @@ KMTL_EXPORT
 @class KidoMTLCommandQueue;
 @class KidoMTLCommandBuffer;
 
+typedef struct KidoMetalTransportOps {
+    io_connect_t (*openControl)(void *ctx);
+    io_connect_t (*openSlot)(void *ctx, uint32_t slotId, uint32_t expectedGen,
+                             uint32_t *outSlotId, uint32_t *outGen);
+    void (*closeConnect)(void *ctx, io_connect_t conn);
+    kern_return_t (*rpc)(void *ctx, io_connect_t conn,
+                         const struct kmtl_uc_call *call,
+                         struct kmtl_resp_hdr *resp);
+    BOOL (*mapBuffer)(void *ctx, io_connect_t conn, uint64_t handle,
+                      mach_vm_address_t *outAddr, mach_vm_size_t *outSize);
+    void (*unmapBuffer)(void *ctx, io_connect_t conn, uint64_t handle);
+    kern_return_t (*waitTopology)(void *ctx, io_connect_t conn,
+                                  uint64_t lastEpoch, uint32_t timeoutMs,
+                                  uint64_t *outEpoch, uint32_t *outActive);
+    void *ctx;
+} KidoMetalTransportOps;
+
+__attribute__((visibility("hidden")))
+void KidoMetalSetTransportOpsForTesting(const KidoMetalTransportOps *ops);
+__attribute__((visibility("hidden")))
+void KidoMetalResetRegistryForTesting(void);
+
 @interface KidoMTLDevice : NSObject <MTLDevice> {
     io_connect_t _connect;
     struct kmtl_device_info _info;
+    uint32_t _slotId;
+    uint32_t _slotGeneration;
+    uint32_t _slotFlags;
+    uint64_t _bar4Offset;
+    uint64_t _bar4Size;
+    uint64_t _privateVramBytes;
+    uint64_t _leaseMinNs;
+    int32_t _removed;
+    int32_t _removalRequested;
     NSString *_name;
     MTLArchitecture *_architecture;
     uint64_t _currentAllocatedSize;
     BOOL _shouldMaximizeConcurrentCompilation;
 }
 - (instancetype)initWithConnect:(io_connect_t)connect info:(const struct kmtl_device_info *)info;
+- (instancetype)initWithConnect:(io_connect_t)connect slotInfo:(const struct kmtl_device_slot_info *)slotInfo;
 - (io_connect_t)ioConnect;
 - (const struct kmtl_device_info *)deviceInfo;
+- (uint32_t)kidoSlotId;
+- (uint32_t)kidoSlotGeneration;
+- (void)kidoMarkRemovalRequested;
+- (void)kidoMarkRemoved;
+- (BOOL)kidoIsRemoved;
 - (kern_return_t)rpc:(struct kmtl_req_hdr *)req
                inBuf:(const void *)inBuf
                inLen:(uint32_t)inLen

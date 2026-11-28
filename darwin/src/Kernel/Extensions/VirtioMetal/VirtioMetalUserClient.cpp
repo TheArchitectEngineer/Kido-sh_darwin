@@ -22,6 +22,8 @@ validateOpcodePayloadBounds(uint32_t opcode, uint32_t inLen, uint32_t outCap)
     switch (opcode) {
     case KMTL_OP_GET_DEVICE_INFO:
         return inLen == 0 && outCap <= 4096u;
+    case KMTL_OP_LIST_DEVICES:
+        return inLen == 0 && outCap <= KMTL_MAX_OUT_PAYLOAD;
     case KMTL_OP_CREATE_BUFFER:
     case KMTL_OP_DESTROY_BUFFER:
     case KMTL_OP_DESTROY_LIBRARY:
@@ -52,7 +54,13 @@ VirtioMetalUserClient::initWithTask(task_t owningTask, void *securityToken, UInt
     if (!super::initWithTask(owningTask, securityToken, type))
         return false;
 
+    if (type != KMTL_UC_TYPE_DEFAULT &&
+        type != KMTL_UC_TYPE_SLOT_DEFERRED &&
+        type != KMTL_UC_TYPE_CONTROL)
+        return false;
+
     fTask = owningTask;
+    fOpenType = (uint32_t)type;
     fBufLifecycleLock = IOLockAlloc();
     fLock = IOLockAlloc();
     if (!fBufLifecycleLock || !fLock) {
@@ -84,6 +92,15 @@ VirtioMetalUserClient::start(IOService *provider)
     }
     dev->retain();
 
+    if (fOpenType == KMTL_UC_TYPE_CONTROL || fOpenType == KMTL_UC_TYPE_SLOT_DEFERRED) {
+        IOLockLock(fLock);
+        fDevice = dev;
+        fClientId = 0;
+        fClientOpened = false;
+        IOLockUnlock(fLock);
+        return true;
+    }
+
     uint32_t clientId = dev->allocClientId();
 
     struct kmtl_req_hdr req = {};
@@ -92,10 +109,14 @@ VirtioMetalUserClient::start(IOService *provider)
     req.version   = KMTL_PROTO_VERSION;
     req.opcode    = KMTL_OP_CLIENT_OPEN;
     req.client_id = clientId;
+    req.arg0      = 0;
+    req.arg1      = 0;
 
     IOReturn ret = dev->submitRPC(&req, NULL, 0, &resp, NULL, 0);
     if (ret != kIOReturnSuccess || resp.status != KMTL_OK) {
-        IOLog("VirtioMetalUserClient: CLIENT_OPEN failed (io=0x%x status=%d)\n", ret, resp.status);
+        if (resp.status != KMTL_ERR_DEV_REMOVED && resp.status != KMTL_ERR_NOENT) {
+            IOLog("VirtioMetalUserClient: CLIENT_OPEN failed (io=0x%x status=%d)\n", ret, resp.status);
+        }
         dev->release();
         return false;
     }
@@ -103,6 +124,8 @@ VirtioMetalUserClient::start(IOService *provider)
     IOLockLock(fLock);
     fDevice = dev;
     fClientId = clientId;
+    fSlotId = (uint32_t)resp.arg0;
+    fSlotGeneration = (uint32_t)resp.arg1;
     fClientOpened = true;
     IOLockUnlock(fLock);
     return true;
@@ -223,7 +246,7 @@ VirtioMetalUserClient::free()
 }
 
 VirtioMetalBufferEntry *
-VirtioMetalUserClient::findBufferLocked(uint32_t handle)
+VirtioMetalUserClient::findBufferLocked(uint64_t handle)
 {
     for (uint32_t i = 0; i < fBufferCount; i++) {
         if (fBuffers[i].handle == handle)
@@ -233,7 +256,7 @@ VirtioMetalUserClient::findBufferLocked(uint32_t handle)
 }
 
 bool
-VirtioMetalUserClient::recordBufferLocked(uint32_t handle, uint64_t shmOffset, uint64_t alignedLen)
+VirtioMetalUserClient::recordBufferLocked(uint64_t handle, uint64_t shmOffset, uint64_t alignedLen)
 {
     if (fClosed || handle == 0 || fBufferCount >= KMTL_MAX_BUFFERS_PER_CLIENT)
         return false;
@@ -265,7 +288,7 @@ VirtioMetalUserClient::recordBufferLocked(uint32_t handle, uint64_t shmOffset, u
 }
 
 bool
-VirtioMetalUserClient::removeBufferLocked(uint32_t handle,
+VirtioMetalUserClient::removeBufferLocked(uint64_t handle,
                                           IOMemoryDescriptor **outDesc,
                                           IOMemoryMap **outMap)
 {
@@ -304,9 +327,124 @@ VirtioMetalUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         return handleMapBuffer(args);
     case KMTL_UC_SELECTOR_UNMAP_BUFFER:
         return handleUnmapBuffer(args);
+    case KMTL_UC_SELECTOR_OPEN_SLOT:
+        return handleOpenSlot(args);
+    case KMTL_UC_SELECTOR_WAIT_TOPOLOGY:
+        return handleWaitTopology(args);
     default:
         return kIOReturnUnsupported;
     }
+}
+
+IOReturn
+VirtioMetalUserClient::handleOpenSlot(IOExternalMethodArguments *args)
+{
+    if (!fLock || !fBufLifecycleLock || current_task() != fTask)
+        return kIOReturnNotPermitted;
+    if (fOpenType != KMTL_UC_TYPE_SLOT_DEFERRED)
+        return kIOReturnUnsupported;
+    if (!args || !args->scalarInput || args->scalarInputCount < 1)
+        return kIOReturnBadArgument;
+
+    uint64_t slotId64 = args->scalarInput[0];
+    uint64_t expectedGen64 = (args->scalarInputCount >= 2) ? args->scalarInput[1] : 0ULL;
+    if (slotId64 > 0xFFFFFFFFULL || expectedGen64 > 0xFFFFFFFFULL)
+        return kIOReturnBadArgument;
+
+    IOLockLock(fBufLifecycleLock);
+    IOLockLock(fLock);
+    if (fClosed || !fDevice || fClientOpened) {
+        IOLockUnlock(fLock);
+        IOLockUnlock(fBufLifecycleLock);
+        return fClientOpened ? kIOReturnExclusiveAccess : kIOReturnNotOpen;
+    }
+    VirtioMetalDevice *dev = fDevice;
+    dev->retain();
+    IOLockUnlock(fLock);
+
+    uint32_t clientId = dev->allocClientId();
+    struct kmtl_req_hdr req = {};
+    struct kmtl_resp_hdr resp = {};
+    req.magic     = KMTL_MAGIC;
+    req.version   = KMTL_PROTO_VERSION;
+    req.opcode    = KMTL_OP_CLIENT_OPEN;
+    req.client_id = clientId;
+    req.arg0      = slotId64;
+    req.arg1      = expectedGen64;
+
+    IOReturn ret = dev->submitRPC(&req, NULL, 0, &resp, NULL, 0);
+    if (ret != kIOReturnSuccess) {
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return ret;
+    }
+    if (resp.status != KMTL_OK) {
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return (resp.status == KMTL_ERR_DEV_REMOVED || resp.status == KMTL_ERR_NOENT)
+            ? kIOReturnNotAttached
+            : kIOReturnIOError;
+    }
+
+    IOLockLock(fLock);
+    if (fClosed) {
+        IOLockUnlock(fLock);
+        struct kmtl_req_hdr creq = {};
+        struct kmtl_resp_hdr cresp = {};
+        creq.magic     = KMTL_MAGIC;
+        creq.version   = KMTL_PROTO_VERSION;
+        creq.opcode    = KMTL_OP_CLIENT_CLOSE;
+        creq.client_id = clientId;
+        dev->submitRPC(&creq, NULL, 0, &cresp, NULL, 0);
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return kIOReturnNotOpen;
+    }
+    fClientId = clientId;
+    fSlotId = (uint32_t)resp.arg0;
+    fSlotGeneration = (uint32_t)resp.arg1;
+    fClientOpened = true;
+    IOLockUnlock(fLock);
+    IOLockUnlock(fBufLifecycleLock);
+    dev->release();
+
+    if (args->scalarOutput && args->scalarOutputCount >= 2) {
+        args->scalarOutput[0] = resp.arg0;
+        args->scalarOutput[1] = resp.arg1;
+        args->scalarOutputCount = 2;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn
+VirtioMetalUserClient::handleWaitTopology(IOExternalMethodArguments *args)
+{
+    if (!fLock || current_task() != fTask)
+        return kIOReturnNotPermitted;
+    if (!args || !args->scalarInput || args->scalarInputCount < 2 ||
+        !args->scalarOutput || args->scalarOutputCount < 2)
+        return kIOReturnBadArgument;
+
+    uint64_t lastEpoch = args->scalarInput[0];
+    uint32_t timeoutMs = (args->scalarInput[1] > 60000ULL) ? 60000u : (uint32_t)args->scalarInput[1];
+
+    IOLockLock(fLock);
+    VirtioMetalDevice *dev = (!fClosed && fDevice) ? fDevice : NULL;
+    if (dev)
+        dev->retain();
+    IOLockUnlock(fLock);
+    if (!dev)
+        return kIOReturnNotOpen;
+
+    uint64_t newEpoch = lastEpoch;
+    uint32_t activeCount = 0;
+    IOReturn ret = dev->waitForTopologyChange(lastEpoch, timeoutMs, &newEpoch, &activeCount);
+    dev->release();
+
+    args->scalarOutput[0] = newEpoch;
+    args->scalarOutput[1] = (uint64_t)activeCount;
+    args->scalarOutputCount = 2;
+    return ret;
 }
 
 IOReturn
@@ -318,14 +456,13 @@ VirtioMetalUserClient::handleMapBuffer(IOExternalMethodArguments *args)
         !args->scalarOutput || args->scalarOutputCount < 2)
         return kIOReturnBadArgument;
 
-    uint64_t handle64 = args->scalarInput[0];
-    if (handle64 == 0 || handle64 > 0xFFFFFFFFULL)
+    uint64_t handle = args->scalarInput[0];
+    if (handle == 0)
         return kIOReturnBadArgument;
-    uint32_t handle = (uint32_t)handle64;
 
     IOLockLock(fBufLifecycleLock);
     IOLockLock(fLock);
-    if (fClosed || !fDevice) {
+    if (fClosed || !fDevice || !fClientOpened) {
         IOLockUnlock(fLock);
         IOLockUnlock(fBufLifecycleLock);
         return kIOReturnNotOpen;
@@ -339,6 +476,12 @@ VirtioMetalUserClient::handleMapBuffer(IOExternalMethodArguments *args)
         IOLockUnlock(fBufLifecycleLock);
         dev->release();
         return kIOReturnNotFound;
+    }
+    if (entry->shmOffset == KMTL_SHM_OFFSET_NONE || dev->shmPhys() == 0) {
+        IOLockUnlock(fLock);
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return kIOReturnUnsupported;
     }
 
     if (entry->memMap) {
@@ -419,15 +562,15 @@ VirtioMetalUserClient::handleUnmapBuffer(IOExternalMethodArguments *args)
     if (!args || !args->scalarInput || args->scalarInputCount < 1)
         return kIOReturnBadArgument;
 
-    uint64_t handle64 = args->scalarInput[0];
-    if (handle64 == 0 || handle64 > 0xFFFFFFFFULL)
+    uint64_t handle = args->scalarInput[0];
+    if (handle == 0)
         return kIOReturnBadArgument;
 
     IOMemoryMap *oldMap = NULL;
     IOLockLock(fBufLifecycleLock);
     IOLockLock(fLock);
     if (!fClosed) {
-        VirtioMetalBufferEntry *entry = findBufferLocked((uint32_t)handle64);
+        VirtioMetalBufferEntry *entry = findBufferLocked(handle);
         if (entry && entry->memMap) {
             oldMap = entry->memMap;
             entry->memMap = NULL;
@@ -462,6 +605,11 @@ VirtioMetalUserClient::handleRPC(IOExternalMethodArguments *args)
     if ((call.in_len > 0 && call.in_ptr == 0) || (call.out_cap > 0 && call.out_ptr == 0))
         return kIOReturnBadArgument;
 
+    bool isControlOpcode = (call.req.opcode == KMTL_OP_LIST_DEVICES ||
+                            call.req.opcode == KMTL_OP_GET_DEVICE_INFO);
+    if (fOpenType == KMTL_UC_TYPE_CONTROL && !isControlOpcode)
+        return kIOReturnNotPermitted;
+
     bool isBufLifecycle = (call.req.opcode == KMTL_OP_CREATE_BUFFER ||
                            call.req.opcode == KMTL_OP_DESTROY_BUFFER);
     if (isBufLifecycle)
@@ -469,16 +617,27 @@ VirtioMetalUserClient::handleRPC(IOExternalMethodArguments *args)
 
     VirtioMetalDevice *dev = NULL;
     uint32_t clientId = 0;
+    bool opened = false;
     IOLockLock(fLock);
     if (!fClosed && fDevice) {
         dev = fDevice;
         dev->retain();
         clientId = fClientId;
+        opened = fClientOpened;
         fActiveRpcCount++;
     }
     IOLockUnlock(fLock);
 
-    if (!dev) {
+    if (!dev || (!isControlOpcode && !opened)) {
+        if (dev) {
+            IOLockLock(fLock);
+            if (fActiveRpcCount > 0)
+                fActiveRpcCount--;
+            if (fActiveRpcCount == 0 && fClosed)
+                IOLockWakeup(fLock, &fActiveRpcCount, /*oneThread=*/false);
+            IOLockUnlock(fLock);
+            dev->release();
+        }
         if (isBufLifecycle)
             IOLockUnlock(fBufLifecycleLock);
         return kIOReturnNotOpen;
@@ -500,14 +659,14 @@ VirtioMetalUserClient::handleRPC(IOExternalMethodArguments *args)
 
     /* For DESTROY_BUFFER, verify handle ownership and tear down mapping before host RPC. */
     if (call.req.opcode == KMTL_OP_DESTROY_BUFFER) {
-        if (call.req.handle == 0 || call.req.handle > 0xFFFFFFFFULL) {
+        if (call.req.handle == 0) {
             ret = kIOReturnBadArgument;
             goto cleanup;
         }
         IOMemoryDescriptor *removedDesc = NULL;
         IOMemoryMap *removedMap = NULL;
         IOLockLock(fLock);
-        bool found = removeBufferLocked((uint32_t)call.req.handle, &removedDesc, &removedMap);
+        bool found = removeBufferLocked(call.req.handle, &removedDesc, &removedMap);
         IOLockUnlock(fLock);
         if (!found) {
             ret = kIOReturnNotFound;
@@ -564,16 +723,23 @@ VirtioMetalUserClient::handleRPC(IOExternalMethodArguments *args)
         uint64_t shmLen = dev->shmLength();
         uint64_t shmOffset = resp.arg0;
         uint64_t alignedLen = resp.arg1;
-        bool valid = (resp.handle != 0 && resp.handle <= 0xFFFFFFFFULL &&
-                      alignedLen > 0 &&
-                      ((shmPhys + shmOffset) & PAGE_MASK) == 0 &&
-                      (alignedLen & PAGE_MASK) == 0 &&
-                      shmOffset <= shmLen &&
-                      alignedLen <= shmLen - shmOffset);
+        bool isPrivateZeroBar = (shmOffset == KMTL_SHM_OFFSET_NONE);
+        bool valid = false;
+        if (isPrivateZeroBar) {
+            valid = (resp.handle != 0 && alignedLen > 0);
+        } else {
+            valid = (resp.handle != 0 &&
+                     shmPhys != 0 &&
+                     alignedLen > 0 &&
+                     ((shmPhys + shmOffset) & PAGE_MASK) == 0 &&
+                     (alignedLen & PAGE_MASK) == 0 &&
+                     shmOffset <= shmLen &&
+                     alignedLen <= shmLen - shmOffset);
+        }
         bool recorded = false;
         if (valid) {
             IOLockLock(fLock);
-            recorded = recordBufferLocked((uint32_t)resp.handle, shmOffset, alignedLen);
+            recorded = recordBufferLocked(resp.handle, shmOffset, alignedLen);
             IOLockUnlock(fLock);
         }
         if (!recorded) {

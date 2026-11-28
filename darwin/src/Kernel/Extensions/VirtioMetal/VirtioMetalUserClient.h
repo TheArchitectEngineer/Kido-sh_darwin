@@ -9,11 +9,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include "VirtioMetalDevice.h"
 
-#define KMTL_UC_SELECTOR_MAP_BUFFER   1u
-#define KMTL_UC_SELECTOR_UNMAP_BUFFER 2u
-
 struct VirtioMetalBufferEntry {
-    uint32_t handle;
+    uint64_t handle;
     uint64_t shmOffset;
     uint64_t alignedLen;
     IOMemoryDescriptor *memDesc;
@@ -41,16 +38,21 @@ private:
     IOReturn handleRPC(IOExternalMethodArguments *args);
     IOReturn handleMapBuffer(IOExternalMethodArguments *args);
     IOReturn handleUnmapBuffer(IOExternalMethodArguments *args);
-    bool recordBufferLocked(uint32_t handle, uint64_t shmOffset, uint64_t alignedLen);
-    bool removeBufferLocked(uint32_t handle, IOMemoryDescriptor **outDesc, IOMemoryMap **outMap);
-    VirtioMetalBufferEntry *findBufferLocked(uint32_t handle);
+    IOReturn handleOpenSlot(IOExternalMethodArguments *args);
+    IOReturn handleWaitTopology(IOExternalMethodArguments *args);
+    bool recordBufferLocked(uint64_t handle, uint64_t shmOffset, uint64_t alignedLen);
+    bool removeBufferLocked(uint64_t handle, IOMemoryDescriptor **outDesc, IOMemoryMap **outMap);
+    VirtioMetalBufferEntry *findBufferLocked(uint64_t handle);
     void closeClient();
 
     task_t fTask;
     VirtioMetalDevice *fDevice;
     IOLock *fBufLifecycleLock;
     IOLock *fLock;
+    uint32_t fOpenType;
     uint32_t fClientId;
+    uint32_t fSlotId;
+    uint32_t fSlotGeneration;
     uint32_t fActiveRpcCount;
     bool fClientOpened;
     bool fClosed;

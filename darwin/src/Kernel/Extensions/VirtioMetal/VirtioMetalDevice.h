@@ -33,6 +33,11 @@ public:
     uint64_t shmPhys() const { return fShmPhys; }
     uint64_t shmLength() const { return fShmLength; }
     const struct kmtl_device_config &deviceConfig() const { return fConfig; }
+    bool isMultiDevice() const { return (fConfig.flags & KMTL_FEAT_MULTI_DEVICE) != 0; }
+    uint64_t topologyEpoch() const;
+    uint32_t activeDevices() const;
+    IOReturn waitForTopologyChange(uint64_t lastSeenEpoch, uint32_t timeoutMs,
+                                   uint64_t *outEpoch, uint32_t *outActive);
 
     bool tryReserveWiredBytes(uint64_t bytes);
     void releaseWiredBytes(uint64_t bytes);
@@ -46,6 +51,8 @@ public:
 
 private:
     bool readDeviceConfig();
+    void refreshDeviceConfigLocked();
+    void handleConfigChangeLocked();
     bool setupQueue();
     bool setupSlots();
     bool setupInterrupt();
@@ -71,6 +78,8 @@ private:
     IOInterruptEventSource *fInterruptSource;
 
     struct kmtl_device_config fConfig;
+    uint64_t fTopologyEpoch;
+    uint32_t fActiveDevices;
     uint64_t fShmPhys;
     uint64_t fShmLength;
     uint64_t fWiredBytes;

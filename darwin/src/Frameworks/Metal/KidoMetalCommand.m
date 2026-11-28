@@ -26,6 +26,22 @@ KidoNowSeconds(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static NSInteger
+KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
+{
+    if (status == KMTL_ERR_DEV_REMOVED ||
+        kr == kIOReturnNotAttached ||
+        kr == kIOReturnNoDevice)
+        return MTLCommandBufferErrorDeviceRemoved;
+    if (kr == kIOReturnTimeout)
+        return MTLCommandBufferErrorTimeout;
+    if (status == KMTL_ERR_NOMEM)
+        return MTLCommandBufferErrorOutOfMemory;
+    if (status == KMTL_ERR_PERM)
+        return MTLCommandBufferErrorNotPermitted;
+    return MTLCommandBufferErrorInternal;
+}
+
 /* --- KidoMTLCommandQueue --- */
 
 @implementation KidoMTLCommandQueue
@@ -797,10 +813,12 @@ KidoNowSeconds(void)
                              outCap:errBuf ? kCmdErrorBufCap : 0];
     if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
         finalStatus = MTLCommandBufferStatusError;
-        NSInteger code = (kr == kIOReturnTimeout) ? MTLCommandBufferErrorTimeout
-                                                  : MTLCommandBufferErrorInternal;
+        NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
+        NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
+            ? @"GPU device was removed"
+            : @"GPU command buffer execution failed";
         err = [KidoMakeError(MTLCommandBufferErrorDomain, code, errBuf, resp.extra_len,
-                             @"GPU command buffer execution failed") retain];
+                             fallback) retain];
     } else {
         gpuStart = (double)resp.arg0 * 1e-9;
         gpuEnd   = (double)resp.arg1 * 1e-9;
@@ -882,7 +900,11 @@ KidoNowSeconds(void)
     uint64_t seq = 0;
     BOOL ok = YES;
 
-    if (overflow) {
+    if ([_device kidoIsRemoved]) {
+        ok = NO;
+        err = [KidoMakeError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorDeviceRemoved,
+                             NULL, 0, @"GPU device was removed") retain];
+    } else if (overflow) {
         ok = NO;
         err = [KidoMakeError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorOutOfMemory,
                              NULL, 0, @"command stream exceeded maximum payload size") retain];
@@ -904,10 +926,12 @@ KidoNowSeconds(void)
                                  outCap:errBuf ? kCmdErrorBufCap : 0];
         if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
             ok = NO;
-            NSInteger code = (kr == kIOReturnTimeout) ? MTLCommandBufferErrorTimeout
-                                                      : MTLCommandBufferErrorInternal;
+            NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
+            NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
+                ? @"GPU device was removed"
+                : @"GPU command buffer submission failed";
             err = [KidoMakeError(MTLCommandBufferErrorDomain, code, errBuf, resp.extra_len,
-                                 @"GPU command buffer submission failed") retain];
+                                 fallback) retain];
         } else {
             seq = resp.arg0;
         }

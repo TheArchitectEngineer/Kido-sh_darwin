@@ -51,93 +51,717 @@ KidoDecodeFunctionNames(const char *buf, uint32_t len)
     return arr;
 }
 
-static KidoMTLDevice *
-KidoGetDefaultDeviceSingleton(void)
+/* --- Transport Abstraction & Multi-GPU Device Registry --- */
+
+static const KidoMetalTransportOps *sTestTransportOps = NULL;
+
+static io_service_t
+KidoCopyVirtioMetalService(void)
 {
-    static KidoMTLDevice *sDevice = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        io_service_t service = IOServiceGetMatchingService(
-            kIOMainPortDefault, IOServiceMatching("VirtioMetalDevice"));
-        if (!service) {
-            service = IOServiceGetMatchingService(
-                kIOMainPortDefault, IOServiceNameMatching("VirtioMetal"));
-        }
-        if (!service)
-            return;
+    io_service_t service = IOServiceGetMatchingService(
+        kIOMainPortDefault, IOServiceMatching("VirtioMetalDevice"));
+    if (!service) {
+        service = IOServiceGetMatchingService(
+            kIOMainPortDefault, IOServiceNameMatching("VirtioMetal"));
+    }
+    return service;
+}
 
-        uint64_t regID = 0;
-        IORegistryEntryGetRegistryEntryID(service, &regID);
+static io_connect_t
+KidoOpenControlConnection(void)
+{
+    if (sTestTransportOps && sTestTransportOps->openControl)
+        return sTestTransportOps->openControl(sTestTransportOps->ctx);
+    io_service_t service = KidoCopyVirtioMetalService();
+    if (!service)
+        return MACH_PORT_NULL;
+    io_connect_t conn = MACH_PORT_NULL;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), KMTL_UC_TYPE_CONTROL, &conn);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS)
+        return MACH_PORT_NULL;
+    return conn;
+}
 
-        io_connect_t conn = MACH_PORT_NULL;
-        kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &conn);
-        IOObjectRelease(service);
-        if (kr != KERN_SUCCESS || conn == MACH_PORT_NULL)
-            return;
+static io_connect_t
+KidoOpenSlotConnection(uint32_t slotId, uint32_t expectedGen,
+                       uint32_t *outSlotId, uint32_t *outGen)
+{
+    if (sTestTransportOps && sTestTransportOps->openSlot) {
+        return sTestTransportOps->openSlot(sTestTransportOps->ctx, slotId, expectedGen,
+                                           outSlotId, outGen);
+    }
+    io_service_t service = KidoCopyVirtioMetalService();
+    if (!service)
+        return MACH_PORT_NULL;
+    io_connect_t conn = MACH_PORT_NULL;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), KMTL_UC_TYPE_SLOT_DEFERRED, &conn);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS || conn == MACH_PORT_NULL)
+        return MACH_PORT_NULL;
+
+    uint64_t inScalars[2] = { (uint64_t)slotId, (uint64_t)expectedGen };
+    uint64_t outScalars[2] = { 0, 0 };
+    uint32_t outCount = 2;
+    kr = IOConnectCallScalarMethod(conn, KMTL_UC_SELECTOR_OPEN_SLOT,
+                                   inScalars, 2, outScalars, &outCount);
+    if (kr != KERN_SUCCESS) {
+        IOServiceClose(conn);
+        return MACH_PORT_NULL;
+    }
+    if (outSlotId)
+        *outSlotId = (outCount >= 1) ? (uint32_t)outScalars[0] : slotId;
+    if (outGen)
+        *outGen = (outCount >= 2) ? (uint32_t)outScalars[1] : expectedGen;
+    return conn;
+}
+
+static void
+KidoCloseConnection(io_connect_t conn)
+{
+    if (conn == MACH_PORT_NULL)
+        return;
+    if (sTestTransportOps && sTestTransportOps->closeConnect) {
+        sTestTransportOps->closeConnect(sTestTransportOps->ctx, conn);
+        return;
+    }
+    IOServiceClose(conn);
+}
+
+static kern_return_t
+KidoTransportRPC(io_connect_t conn, const struct kmtl_uc_call *call, struct kmtl_resp_hdr *resp)
+{
+    if (sTestTransportOps && sTestTransportOps->rpc)
+        return sTestTransportOps->rpc(sTestTransportOps->ctx, conn, call, resp);
+    size_t respSize = sizeof(*resp);
+    kern_return_t kr = IOConnectCallStructMethod(conn, KMTL_UC_SELECTOR_RPC,
+                                                 call, sizeof(*call),
+                                                 resp, &respSize);
+    if (kr != KERN_SUCCESS || respSize < sizeof(*resp))
+        return (kr != KERN_SUCCESS) ? kr : kIOReturnIOError;
+    return KERN_SUCCESS;
+}
+
+static kern_return_t
+KidoTransportWaitTopology(io_connect_t conn, uint64_t lastEpoch, uint32_t timeoutMs,
+                          uint64_t *outEpoch, uint32_t *outActive)
+{
+    if (sTestTransportOps && sTestTransportOps->waitTopology) {
+        return sTestTransportOps->waitTopology(sTestTransportOps->ctx, conn,
+                                               lastEpoch, timeoutMs, outEpoch, outActive);
+    }
+    uint64_t inScalars[2] = { lastEpoch, (uint64_t)timeoutMs };
+    uint64_t outScalars[2] = { lastEpoch, 0 };
+    uint32_t outCount = 2;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, KMTL_UC_SELECTOR_WAIT_TOPOLOGY,
+                                                 inScalars, 2, outScalars, &outCount);
+    if (outEpoch && outCount >= 1)
+        *outEpoch = outScalars[0];
+    if (outActive && outCount >= 2)
+        *outActive = (uint32_t)outScalars[1];
+    return kr;
+}
+
+typedef struct {
+    uint32_t slotId;
+    uint32_t generation;
+    uint32_t state;
+    KidoMTLDevice *device;
+} KidoRegistrySlotEntry;
+
+@interface KidoDeviceObserver : NSObject {
+@public
+    MTLDeviceNotificationHandler _handler;
+    BOOL _active;
+}
+@end
+
+@implementation KidoDeviceObserver
+- (void)dealloc
+{
+    if (_handler) {
+        Block_release(_handler);
+        _handler = NULL;
+    }
+    [super dealloc];
+}
+@end
+
+typedef struct {
+    KidoMTLDevice *device;
+    NSString *notifyName;
+} KidoPendingDeviceEvent;
+
+typedef struct {
+    pthread_mutex_t lock;
+    io_connect_t controlConn;
+    uint64_t lastEpoch;
+    KidoRegistrySlotEntry *entries;
+    size_t entryCount;
+    size_t entryCap;
+    KidoDeviceObserver **observers;
+    size_t observerCount;
+    size_t observerCap;
+    BOOL watcherRunning;
+    BOOL watcherStop;
+    pthread_t watcherThread;
+} KidoDeviceRegistry;
+
+static KidoDeviceRegistry sRegistry = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .controlConn = MACH_PORT_NULL,
+    .lastEpoch = 0,
+    .entries = NULL,
+    .entryCount = 0,
+    .entryCap = 0,
+    .observers = NULL,
+    .observerCount = 0,
+    .observerCap = 0,
+    .watcherRunning = NO,
+    .watcherStop = NO,
+};
+
+static BOOL
+KidoFetchDeviceSlots(io_connect_t controlConn,
+                     struct kmtl_device_slot_info **outSlots,
+                     uint32_t *outCount,
+                     uint64_t *outEpoch,
+                     BOOL *outUnsupported)
+{
+    *outSlots = NULL;
+    *outCount = 0;
+    if (outUnsupported)
+        *outUnsupported = NO;
+
+    uint32_t capEntries = 32u;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        size_t bufBytes = sizeof(struct kmtl_list_devices_hdr) +
+                          (size_t)capEntries * sizeof(struct kmtl_device_slot_info);
+        if (bufBytes > KMTL_MAX_OUT_PAYLOAD)
+            bufBytes = KMTL_MAX_OUT_PAYLOAD;
+        uint8_t *buf = (uint8_t *)malloc(bufBytes);
+        if (!buf)
+            return NO;
 
         struct kmtl_uc_call call;
-        memset(&call, 0, sizeof(call));
-        struct kmtl_device_info info;
-        memset(&info, 0, sizeof(info));
         struct kmtl_resp_hdr resp;
+        memset(&call, 0, sizeof(call));
         memset(&resp, 0, sizeof(resp));
-
         call.req.magic   = KMTL_MAGIC;
         call.req.version = KMTL_PROTO_VERSION;
-        call.req.opcode  = KMTL_OP_GET_DEVICE_INFO;
-        call.out_ptr     = (uint64_t)(uintptr_t)&info;
-        call.out_cap     = (uint32_t)sizeof(info);
+        call.req.opcode  = KMTL_OP_LIST_DEVICES;
+        call.req.arg0    = 0;
+        call.out_ptr     = (uint64_t)(uintptr_t)buf;
+        call.out_cap     = (uint32_t)bufBytes;
 
-        size_t respSize = sizeof(resp);
-        kr = IOConnectCallStructMethod(conn, KMTL_UC_SELECTOR_RPC,
-                                       &call, sizeof(call),
-                                       &resp, &respSize);
-        if (kr != KERN_SUCCESS || respSize < sizeof(resp) ||
-            resp.status != KMTL_OK || resp.extra_len < sizeof(info)) {
-            IOServiceClose(conn);
-            return;
+        kern_return_t kr = KidoTransportRPC(controlConn, &call, &resp);
+        if (kr != KERN_SUCCESS) {
+            free(buf);
+            if (kr == kIOReturnUnsupported && outUnsupported)
+                *outUnsupported = YES;
+            return NO;
         }
-        if (regID != 0)
-            info.registry_id = regID;
+        if (resp.status == KMTL_ERR_UNSUPP) {
+            free(buf);
+            if (outUnsupported)
+                *outUnsupported = YES;
+            return NO;
+        }
+        if (resp.status != KMTL_OK || resp.extra_len < sizeof(struct kmtl_list_devices_hdr)) {
+            free(buf);
+            return NO;
+        }
 
-        sDevice = [[KidoMTLDevice alloc] initWithConnect:conn info:&info];
-        if (!sDevice)
-            IOServiceClose(conn);
-    });
-    return sDevice;
+        struct kmtl_list_devices_hdr hdr;
+        memcpy(&hdr, buf, sizeof(hdr));
+        if (hdr.total_count > hdr.count &&
+            hdr.total_count > capEntries &&
+            bufBytes < KMTL_MAX_OUT_PAYLOAD) {
+            capEntries = hdr.total_count;
+            free(buf);
+            continue;
+        }
+
+        uint32_t avail = (uint32_t)((resp.extra_len - sizeof(hdr)) / sizeof(struct kmtl_device_slot_info));
+        uint32_t n = hdr.count < avail ? hdr.count : avail;
+        struct kmtl_device_slot_info *slots = NULL;
+        if (n > 0) {
+            slots = (struct kmtl_device_slot_info *)malloc((size_t)n * sizeof(struct kmtl_device_slot_info));
+            if (!slots) {
+                free(buf);
+                return NO;
+            }
+            memcpy(slots, buf + sizeof(hdr), (size_t)n * sizeof(struct kmtl_device_slot_info));
+        }
+        free(buf);
+        *outSlots = slots;
+        *outCount = n;
+        if (outEpoch)
+            *outEpoch = hdr.topology_epoch;
+        return YES;
+    }
+    return NO;
+}
+
+static KidoMTLDevice *
+KidoOpenLegacySingleDevice(void)
+{
+    if (sTestTransportOps != NULL)
+        return nil;
+    io_service_t service = KidoCopyVirtioMetalService();
+    if (!service)
+        return nil;
+    uint64_t regID = 0;
+    IORegistryEntryGetRegistryEntryID(service, &regID);
+
+    io_connect_t conn = MACH_PORT_NULL;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), KMTL_UC_TYPE_DEFAULT, &conn);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS || conn == MACH_PORT_NULL)
+        return nil;
+
+    struct kmtl_uc_call call;
+    struct kmtl_device_info info;
+    struct kmtl_resp_hdr resp;
+    memset(&call, 0, sizeof(call));
+    memset(&info, 0, sizeof(info));
+    memset(&resp, 0, sizeof(resp));
+    call.req.magic   = KMTL_MAGIC;
+    call.req.version = KMTL_PROTO_VERSION;
+    call.req.opcode  = KMTL_OP_GET_DEVICE_INFO;
+    call.out_ptr     = (uint64_t)(uintptr_t)&info;
+    call.out_cap     = (uint32_t)sizeof(info);
+
+    kr = KidoTransportRPC(conn, &call, &resp);
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.extra_len < sizeof(info)) {
+        KidoCloseConnection(conn);
+        return nil;
+    }
+    if (regID != 0 && info.registry_id == 0)
+        info.registry_id = regID;
+    KidoMTLDevice *dev = [[KidoMTLDevice alloc] initWithConnect:conn info:&info];
+    if (!dev)
+        KidoCloseConnection(conn);
+    return dev;
+}
+
+static BOOL
+KidoAppendRegistryEntryLocked(KidoRegistrySlotEntry entry)
+{
+    if (sRegistry.entryCount == sRegistry.entryCap) {
+        size_t nc = sRegistry.entryCap ? (sRegistry.entryCap * 2) : 8;
+        KidoRegistrySlotEntry *na = (KidoRegistrySlotEntry *)realloc(
+            sRegistry.entries, nc * sizeof(KidoRegistrySlotEntry));
+        if (!na)
+            return NO;
+        sRegistry.entries = na;
+        sRegistry.entryCap = nc;
+    }
+    sRegistry.entries[sRegistry.entryCount++] = entry;
+    return YES;
+}
+
+static void
+KidoAppendPendingEvent(KidoPendingDeviceEvent **events, size_t *count, size_t *cap,
+                       KidoMTLDevice *dev, NSString *name)
+{
+    if (!dev || !name)
+        return;
+    if (*count == *cap) {
+        size_t nc = *cap ? (*cap * 2) : 8;
+        KidoPendingDeviceEvent *na = (KidoPendingDeviceEvent *)realloc(
+            *events, nc * sizeof(KidoPendingDeviceEvent));
+        if (!na)
+            return;
+        *events = na;
+        *cap = nc;
+    }
+    (*events)[*count].device = [dev retain];
+    (*events)[*count].notifyName = name;
+    (*count)++;
+}
+
+static void
+KidoDispatchPendingEvents(KidoPendingDeviceEvent *events, size_t eventCount,
+                          KidoDeviceObserver **obsCopy, size_t obsCount)
+{
+    for (size_t e = 0; e < eventCount; e++) {
+        for (size_t o = 0; o < obsCount; o++) {
+            KidoDeviceObserver *obs = obsCopy[o];
+            if (obs && __atomic_load_n(&obs->_active, __ATOMIC_ACQUIRE) && obs->_handler) {
+                obs->_handler(events[e].device, events[e].notifyName);
+            }
+        }
+        [events[e].device release];
+    }
+    for (size_t o = 0; o < obsCount; o++)
+        [obsCopy[o] release];
+    free(obsCopy);
+    free(events);
+}
+
+/*
+ * Synchronizes the local KidoMTLDevice registry against the host topology via KMTL_OP_LIST_DEVICES,
+ * computes (slot_id, generation) additions, removal requests, and removals, and returns a +1 retained
+ * NSArray of currently live devices. Dispatches observer callbacks outside sRegistry.lock.
+ */
+static NSArray *
+KidoRegistrySync(BOOL fireNotifications)
+{
+    KidoPendingDeviceEvent *events = NULL;
+    size_t eventCount = 0;
+    size_t eventCap = 0;
+    KidoDeviceObserver **obsCopy = NULL;
+    size_t obsCount = 0;
+    NSMutableArray *snapshot = [[NSMutableArray alloc] init];
+
+    pthread_mutex_lock(&sRegistry.lock);
+
+    if (sRegistry.controlConn == MACH_PORT_NULL)
+        sRegistry.controlConn = KidoOpenControlConnection();
+
+    struct kmtl_device_slot_info *remoteSlots = NULL;
+    uint32_t remoteCount = 0;
+    uint64_t remoteEpoch = sRegistry.lastEpoch;
+    BOOL listUnsupported = NO;
+    BOOL fetched = NO;
+
+    if (sRegistry.controlConn != MACH_PORT_NULL) {
+        fetched = KidoFetchDeviceSlots(sRegistry.controlConn, &remoteSlots,
+                                       &remoteCount, &remoteEpoch, &listUnsupported);
+        if (!fetched && !listUnsupported) {
+            /* Retry once with a fresh control connection if the previous handle became stale. */
+            KidoCloseConnection(sRegistry.controlConn);
+            sRegistry.controlConn = KidoOpenControlConnection();
+            if (sRegistry.controlConn != MACH_PORT_NULL) {
+                fetched = KidoFetchDeviceSlots(sRegistry.controlConn, &remoteSlots,
+                                               &remoteCount, &remoteEpoch, &listUnsupported);
+            }
+        }
+    }
+
+    if (!fetched) {
+        if (listUnsupported || sRegistry.controlConn == MACH_PORT_NULL) {
+            /* Legacy single-GPU v1 fallback when KMTL_OP_LIST_DEVICES is unavailable. */
+            if (sRegistry.entryCount == 0) {
+                KidoMTLDevice *legacy = KidoOpenLegacySingleDevice();
+                if (legacy) {
+                    KidoRegistrySlotEntry e = { 0, 1, KMTL_SLOT_STATE_ONLINE, legacy };
+                    if (KidoAppendRegistryEntryLocked(e)) {
+                        if (fireNotifications) {
+                            KidoAppendPendingEvent(&events, &eventCount, &eventCap,
+                                                   legacy, MTLDeviceWasAddedNotification);
+                        }
+                    } else {
+                        [legacy release];
+                    }
+                }
+            }
+            for (size_t i = 0; i < sRegistry.entryCount; i++)
+                [snapshot addObject:sRegistry.entries[i].device];
+        }
+        if (fireNotifications && eventCount > 0 && sRegistry.observerCount > 0) {
+            obsCopy = (KidoDeviceObserver **)malloc(sRegistry.observerCount * sizeof(KidoDeviceObserver *));
+            if (obsCopy) {
+                for (size_t i = 0; i < sRegistry.observerCount; i++) {
+                    if (sRegistry.observers[i]->_active)
+                        obsCopy[obsCount++] = [sRegistry.observers[i] retain];
+                }
+            }
+        }
+        pthread_mutex_unlock(&sRegistry.lock);
+        if (eventCount > 0)
+            KidoDispatchPendingEvents(events, eventCount, obsCopy, obsCount);
+        else {
+            free(events);
+            free(obsCopy);
+        }
+        return snapshot;
+    }
+
+    sRegistry.lastEpoch = remoteEpoch;
+
+    /* 1. Detect removals and removal-requests against existing registry entries. */
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < sRegistry.entryCount; i++) {
+        KidoRegistrySlotEntry cur = sRegistry.entries[i];
+        int matchIdx = -1;
+        for (uint32_t r = 0; r < remoteCount; r++) {
+            if (remoteSlots[r].slot_id == cur.slotId &&
+                remoteSlots[r].generation == cur.generation &&
+                (remoteSlots[r].state == KMTL_SLOT_STATE_ONLINE ||
+                 remoteSlots[r].state == KMTL_SLOT_STATE_REMOVAL_REQUESTED)) {
+                matchIdx = (int)r;
+                break;
+            }
+        }
+        if (matchIdx < 0) {
+            [cur.device kidoMarkRemoved];
+            if (fireNotifications) {
+                KidoAppendPendingEvent(&events, &eventCount, &eventCap,
+                                       cur.device, MTLDeviceWasRemovedNotification);
+            }
+            [cur.device release];
+        } else {
+            uint32_t newState = remoteSlots[matchIdx].state;
+            if (cur.state == KMTL_SLOT_STATE_ONLINE &&
+                newState == KMTL_SLOT_STATE_REMOVAL_REQUESTED) {
+                [cur.device kidoMarkRemovalRequested];
+                if (fireNotifications) {
+                    KidoAppendPendingEvent(&events, &eventCount, &eventCap,
+                                           cur.device, MTLDeviceRemovalRequestedNotification);
+                }
+            }
+            cur.state = newState;
+            sRegistry.entries[writeIdx++] = cur;
+        }
+    }
+    sRegistry.entryCount = writeIdx;
+
+    /* 2. Open and register newly attached (slot_id, generation) devices. */
+    for (uint32_t r = 0; r < remoteCount; r++) {
+        const struct kmtl_device_slot_info *si = &remoteSlots[r];
+        if (si->state != KMTL_SLOT_STATE_ONLINE &&
+            si->state != KMTL_SLOT_STATE_REMOVAL_REQUESTED)
+            continue;
+        BOOL exists = NO;
+        for (size_t i = 0; i < sRegistry.entryCount; i++) {
+            if (sRegistry.entries[i].slotId == si->slot_id &&
+                sRegistry.entries[i].generation == si->generation) {
+                exists = YES;
+                break;
+            }
+        }
+        if (exists)
+            continue;
+
+        uint32_t openedSlot = si->slot_id;
+        uint32_t openedGen = si->generation;
+        io_connect_t slotConn = KidoOpenSlotConnection(si->slot_id, si->generation,
+                                                       &openedSlot, &openedGen);
+        if (slotConn == MACH_PORT_NULL)
+            continue;
+        KidoMTLDevice *dev = [[KidoMTLDevice alloc] initWithConnect:slotConn slotInfo:si];
+        if (!dev) {
+            KidoCloseConnection(slotConn);
+            continue;
+        }
+        if (si->state == KMTL_SLOT_STATE_REMOVAL_REQUESTED)
+            [dev kidoMarkRemovalRequested];
+        KidoRegistrySlotEntry ne = { si->slot_id, si->generation, si->state, dev };
+        if (!KidoAppendRegistryEntryLocked(ne)) {
+            [dev release];
+            continue;
+        }
+        if (fireNotifications) {
+            KidoAppendPendingEvent(&events, &eventCount, &eventCap,
+                                   dev, MTLDeviceWasAddedNotification);
+        }
+    }
+
+    free(remoteSlots);
+
+    /* 3. Build returned snapshot ordered by slot_id ascending. */
+    for (size_t i = 0; i < sRegistry.entryCount; i++) {
+        [snapshot addObject:sRegistry.entries[i].device];
+    }
+
+    if (fireNotifications && eventCount > 0 && sRegistry.observerCount > 0) {
+        obsCopy = (KidoDeviceObserver **)malloc(sRegistry.observerCount * sizeof(KidoDeviceObserver *));
+        if (obsCopy) {
+            for (size_t i = 0; i < sRegistry.observerCount; i++) {
+                if (sRegistry.observers[i]->_active)
+                    obsCopy[obsCount++] = [sRegistry.observers[i] retain];
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&sRegistry.lock);
+
+    if (eventCount > 0) {
+        KidoDispatchPendingEvents(events, eventCount, obsCopy, obsCount);
+    } else {
+        free(events);
+        free(obsCopy);
+    }
+    return snapshot;
+}
+
+static void *
+KidoTopologyWatcherMain(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        @autoreleasepool {
+            pthread_mutex_lock(&sRegistry.lock);
+            if (sRegistry.watcherStop || sRegistry.observerCount == 0) {
+                sRegistry.watcherRunning = NO;
+                pthread_mutex_unlock(&sRegistry.lock);
+                return NULL;
+            }
+            if (sRegistry.controlConn == MACH_PORT_NULL)
+                sRegistry.controlConn = KidoOpenControlConnection();
+            io_connect_t conn = sRegistry.controlConn;
+            uint64_t lastEpoch = sRegistry.lastEpoch;
+            pthread_mutex_unlock(&sRegistry.lock);
+
+            if (conn == MACH_PORT_NULL) {
+                struct timespec ts = { 0, 200000000L }; /* 200 ms */
+                nanosleep(&ts, NULL);
+                continue;
+            }
+
+            uint64_t newEpoch = lastEpoch;
+            uint32_t activeCount = 0;
+            kern_return_t kr = KidoTransportWaitTopology(conn, lastEpoch, 500u,
+                                                         &newEpoch, &activeCount);
+            if (kr == KERN_SUCCESS || newEpoch > lastEpoch) {
+                NSArray *snap = KidoRegistrySync(YES);
+                [snap release];
+            } else if (kr == kIOReturnAborted) {
+                continue;
+            } else if (kr != kIOReturnTimeout) {
+                struct timespec ts = { 0, 200000000L };
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+}
+
+void
+KidoMetalSetTransportOpsForTesting(const KidoMetalTransportOps *ops)
+{
+    sTestTransportOps = ops;
+}
+
+void
+KidoMetalResetRegistryForTesting(void)
+{
+    pthread_t joinThr;
+    BOOL needJoin = NO;
+    pthread_mutex_lock(&sRegistry.lock);
+    sRegistry.watcherStop = YES;
+    if (sRegistry.watcherRunning) {
+        joinThr = sRegistry.watcherThread;
+        needJoin = YES;
+    }
+    pthread_mutex_unlock(&sRegistry.lock);
+
+    if (needJoin)
+        pthread_join(joinThr, NULL);
+
+    pthread_mutex_lock(&sRegistry.lock);
+    for (size_t i = 0; i < sRegistry.entryCount; i++)
+        [sRegistry.entries[i].device release];
+    free(sRegistry.entries);
+    sRegistry.entries = NULL;
+    sRegistry.entryCount = 0;
+    sRegistry.entryCap = 0;
+
+    for (size_t i = 0; i < sRegistry.observerCount; i++) {
+        __atomic_store_n(&sRegistry.observers[i]->_active, NO, __ATOMIC_RELEASE);
+        [sRegistry.observers[i] release];
+    }
+    free(sRegistry.observers);
+    sRegistry.observers = NULL;
+    sRegistry.observerCount = 0;
+    sRegistry.observerCap = 0;
+
+    if (sRegistry.controlConn != MACH_PORT_NULL) {
+        KidoCloseConnection(sRegistry.controlConn);
+        sRegistry.controlConn = MACH_PORT_NULL;
+    }
+    sRegistry.lastEpoch = 0;
+    sRegistry.watcherRunning = NO;
+    sRegistry.watcherStop = NO;
+    pthread_mutex_unlock(&sRegistry.lock);
 }
 
 id
 MTLCreateSystemDefaultDevice(void)
 {
-    KidoMTLDevice *dev = KidoGetDefaultDeviceSingleton();
-    return dev ? [dev retain] : nil;
+    NSArray *all = KidoRegistrySync(NO);
+    id first = ([all count] > 0) ? [[all objectAtIndex:0] retain] : nil;
+    [all release];
+    return first;
 }
 
 NSArray *
 MTLCopyAllDevices(void)
 {
-    KidoMTLDevice *dev = KidoGetDefaultDeviceSingleton();
-    if (dev) {
-        id objs[1] = { dev };
-        return [[NSArray alloc] initWithObjects:objs count:1];
-    }
-    return [[NSArray alloc] init];
+    return KidoRegistrySync(NO);
 }
 
 NSArray *
 MTLCopyAllDevicesWithObserver(id *observer, MTLDeviceNotificationHandler handler)
 {
-    (void)handler;
+    NSArray *initial = KidoRegistrySync(NO);
+    KidoDeviceObserver *obs = [[KidoDeviceObserver alloc] init];
+    obs->_handler = handler ? Block_copy(handler) : NULL;
+    obs->_active = YES;
+
+    pthread_mutex_lock(&sRegistry.lock);
+    if (sRegistry.observerCount == sRegistry.observerCap) {
+        size_t nc = sRegistry.observerCap ? (sRegistry.observerCap * 2) : 4;
+        KidoDeviceObserver **na = (KidoDeviceObserver **)realloc(
+            sRegistry.observers, nc * sizeof(KidoDeviceObserver *));
+        if (na) {
+            sRegistry.observers = na;
+            sRegistry.observerCap = nc;
+        }
+    }
+    if (sRegistry.observerCount < sRegistry.observerCap) {
+        sRegistry.observers[sRegistry.observerCount++] = [obs retain];
+        if (!sRegistry.watcherRunning) {
+            sRegistry.watcherStop = NO;
+            if (pthread_create(&sRegistry.watcherThread, NULL, KidoTopologyWatcherMain, NULL) == 0) {
+                sRegistry.watcherRunning = YES;
+            }
+        }
+    }
+    pthread_mutex_unlock(&sRegistry.lock);
+
     if (observer)
-        *observer = [[[NSObject alloc] init] autorelease];
-    return MTLCopyAllDevices();
+        *observer = [obs autorelease];
+    else
+        [obs release];
+    return initial;
 }
 
 void
 MTLRemoveDeviceObserver(id observer)
 {
-    (void)observer;
+    if (!observer || ![observer isKindOfClass:[KidoDeviceObserver class]])
+        return;
+    KidoDeviceObserver *obs = (KidoDeviceObserver *)observer;
+    __atomic_store_n(&obs->_active, NO, __ATOMIC_RELEASE);
+
+    pthread_t joinThr;
+    BOOL needJoin = NO;
+    KidoDeviceObserver *toRelease = nil;
+
+    pthread_mutex_lock(&sRegistry.lock);
+    for (size_t i = 0; i < sRegistry.observerCount; i++) {
+        if (sRegistry.observers[i] == obs) {
+            toRelease = sRegistry.observers[i];
+            sRegistry.observerCount--;
+            if (i < sRegistry.observerCount) {
+                memmove(&sRegistry.observers[i], &sRegistry.observers[i + 1],
+                        (sRegistry.observerCount - i) * sizeof(KidoDeviceObserver *));
+            }
+            break;
+        }
+    }
+    if (sRegistry.observerCount == 0 && sRegistry.watcherRunning) {
+        sRegistry.watcherStop = YES;
+        joinThr = sRegistry.watcherThread;
+        needJoin = YES;
+    }
+    pthread_mutex_unlock(&sRegistry.lock);
+
+    if (needJoin)
+        pthread_join(joinThr, NULL);
+    [toRelease release];
 }
 
 /* --- KidoMTLBuffer --- */
@@ -236,7 +860,7 @@ MTLRemoveDeviceObserver(id observer)
             }
             _noCopyInPlace = NO;
         }
-        if (_mappedAddr != 0) {
+        if (_mappedAddr != 0 && _shmOffset != KMTL_SHM_OFFSET_NONE) {
             [_device unmapBufferHandle:_handle];
             _mappedAddr = 0;
         }
@@ -261,10 +885,20 @@ MTLRemoveDeviceObserver(id observer)
 }
 
 - (uint64_t)kidoHandle { return _handle; }
-- (void *)contents { return _noCopyPtr ? _noCopyPtr : (void *)(uintptr_t)_mappedAddr; }
+- (void *)contents
+{
+    if (_shmOffset == KMTL_SHM_OFFSET_NONE)
+        return NULL;
+    return _noCopyPtr ? _noCopyPtr : (void *)(uintptr_t)_mappedAddr;
+}
 - (NSUInteger)length { return _length; }
 - (NSUInteger)allocatedSize { return (NSUInteger)_alignedLen; }
-- (MTLGPUAddress)gpuAddress { return (MTLGPUAddress)(0x100000000ULL + _shmOffset); }
+- (MTLGPUAddress)gpuAddress
+{
+    if (_shmOffset == KMTL_SHM_OFFSET_NONE)
+        return (MTLGPUAddress)(0x800000000000ULL + (_handle << 16));
+    return (MTLGPUAddress)(0x100000000ULL + _shmOffset);
+}
 - (id)device { return _device; }
 - (id)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
@@ -632,12 +1266,19 @@ MTLRemoveDeviceObserver(id observer)
 
 @implementation KidoMTLDevice
 
-- (instancetype)initWithConnect:(io_connect_t)connect info:(const struct kmtl_device_info *)info
+- (instancetype)initWithConnect:(io_connect_t)connect slotInfo:(const struct kmtl_device_slot_info *)slotInfo
 {
     self = [super init];
     if (self) {
         _connect = connect;
-        _info = *info;
+        _info = slotInfo->info;
+        _slotId = slotInfo->slot_id;
+        _slotGeneration = slotInfo->generation;
+        _slotFlags = slotInfo->flags;
+        _bar4Offset = slotInfo->bar4_offset;
+        _bar4Size = slotInfo->bar4_size;
+        _privateVramBytes = slotInfo->private_vram_bytes;
+        _leaseMinNs = slotInfo->lease_min_ns;
         _info.name[sizeof(_info.name) - 1] = '\0';
         _name = [[NSString alloc] initWithUTF8String:_info.name[0] ? _info.name : "VirtioMetal GPU"];
         NSString *archName = (_info.gpu_family_mask & KMTL_FAM_APPLE1) ? @"applegpu_g16p" : @"kido_vulkan_gpu";
@@ -646,10 +1287,23 @@ MTLRemoveDeviceObserver(id observer)
     return self;
 }
 
+- (instancetype)initWithConnect:(io_connect_t)connect info:(const struct kmtl_device_info *)info
+{
+    struct kmtl_device_slot_info si;
+    memset(&si, 0, sizeof(si));
+    si.slot_id = 0;
+    si.generation = 1;
+    si.state = KMTL_SLOT_STATE_ONLINE;
+    si.bar4_size = info->shm_aperture_bytes;
+    si.private_vram_bytes = info->recommended_max_working_set_size;
+    si.info = *info;
+    return [self initWithConnect:connect slotInfo:&si];
+}
+
 - (void)dealloc
 {
     if (_connect != MACH_PORT_NULL) {
-        IOServiceClose(_connect);
+        KidoCloseConnection(_connect);
         _connect = MACH_PORT_NULL;
     }
     [_name release];
@@ -659,6 +1313,11 @@ MTLRemoveDeviceObserver(id observer)
 
 - (io_connect_t)ioConnect { return _connect; }
 - (const struct kmtl_device_info *)deviceInfo { return &_info; }
+- (uint32_t)kidoSlotId { return _slotId; }
+- (uint32_t)kidoSlotGeneration { return _slotGeneration; }
+- (void)kidoMarkRemovalRequested { __atomic_store_n(&_removalRequested, 1, __ATOMIC_RELEASE); }
+- (void)kidoMarkRemoved { __atomic_store_n(&_removed, 1, __ATOMIC_RELEASE); }
+- (BOOL)kidoIsRemoved { return __atomic_load_n(&_removed, __ATOMIC_ACQUIRE) != 0; }
 
 - (void)adjustAllocatedSize:(int64_t)delta
 {
@@ -693,13 +1352,12 @@ MTLRemoveDeviceObserver(id observer)
     call.out_ptr     = (uint64_t)(uintptr_t)outBuf;
     call.out_cap     = outCap;
 
-    size_t respSize = sizeof(*resp);
     memset(resp, 0, sizeof(*resp));
-    kern_return_t kr = IOConnectCallStructMethod(_connect, KMTL_UC_SELECTOR_RPC,
-                                                 &call, sizeof(call),
-                                                 resp, &respSize);
-    if (kr != KERN_SUCCESS || respSize < sizeof(*resp))
-        return kr != KERN_SUCCESS ? kr : kIOReturnIOError;
+    kern_return_t kr = KidoTransportRPC(_connect, &call, resp);
+    if (kr != KERN_SUCCESS)
+        return kr;
+    if (resp->status == KMTL_ERR_DEV_REMOVED)
+        [self kidoMarkRemoved];
     uint32_t maxOut = outBuf ? outCap : 0;
     if (resp->extra_len > maxOut)
         resp->extra_len = maxOut;
@@ -708,8 +1366,11 @@ MTLRemoveDeviceObserver(id observer)
 
 - (BOOL)mapBufferHandle:(uint64_t)handle outAddr:(mach_vm_address_t *)outAddr outSize:(mach_vm_size_t *)outSize
 {
-    if (!outAddr || !outSize || handle == 0 || handle > 0xFFFFFFFFULL)
+    if (!outAddr || !outSize || handle == 0)
         return NO;
+    if (sTestTransportOps && sTestTransportOps->mapBuffer) {
+        return sTestTransportOps->mapBuffer(sTestTransportOps->ctx, _connect, handle, outAddr, outSize);
+    }
     uint64_t inScalar = handle;
     uint64_t outScalars[2] = { 0, 0 };
     uint32_t outCount = 2;
@@ -725,8 +1386,12 @@ MTLRemoveDeviceObserver(id observer)
 
 - (void)unmapBufferHandle:(uint64_t)handle
 {
-    if (handle == 0 || handle > 0xFFFFFFFFULL)
+    if (handle == 0)
         return;
+    if (sTestTransportOps && sTestTransportOps->unmapBuffer) {
+        sTestTransportOps->unmapBuffer(sTestTransportOps->ctx, _connect, handle);
+        return;
+    }
     uint64_t inScalar = handle;
     IOConnectCallScalarMethod(_connect, KMTL_UC_SELECTOR_UNMAP_BUFFER,
                               &inScalar, 1, NULL, NULL);
@@ -741,12 +1406,22 @@ MTLRemoveDeviceObserver(id observer)
 - (BOOL)supportsBFloat16 { return (_info.flags & KMTL_FEAT_BFLOAT16) != 0; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return YES; }
-- (BOOL)isRemovable { return NO; }
-- (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }
-- (NSUInteger)locationNumber { return 0; }
+- (BOOL)isRemovable { return (_slotFlags & KMTL_SLOT_FLAG_REMOVABLE) != 0; }
+- (MTLDeviceLocation)location
+{
+    if (_slotFlags & KMTL_SLOT_FLAG_REMOTE)
+        return MTLDeviceLocationExternal;
+    if (_slotFlags & KMTL_SLOT_FLAG_REMOVABLE)
+        return MTLDeviceLocationSlot;
+    return MTLDeviceLocationBuiltIn;
+}
+- (NSUInteger)locationNumber { return (NSUInteger)_slotId; }
 - (uint64_t)maxTransferRate { return 0; }
 - (NSUInteger)maxBufferLength { return (NSUInteger)_info.max_buffer_length; }
-- (uint64_t)recommendedMaxWorkingSetSize { return _info.recommended_max_working_set_size; }
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+    return _privateVramBytes ? _privateVramBytes : _info.recommended_max_working_set_size;
+}
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)__atomic_load_n(&_currentAllocatedSize, __ATOMIC_RELAXED); }
 - (NSUInteger)maxThreadgroupMemoryLength { return (NSUInteger)_info.max_threadgroup_memory_length; }
 
@@ -862,34 +1537,39 @@ MTLRemoveDeviceObserver(id observer)
     req.arg1   = (uint64_t)options;
 
     kern_return_t kr = [self rpc:&req inBuf:NULL inLen:0 resp:&resp outBuf:NULL outCap:0];
-    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0 || resp.handle > 0xFFFFFFFFULL)
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0)
         return nil;
 
+    BOOL isPrivateZeroBar = (resp.arg0 == KMTL_SHM_OFFSET_NONE);
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
-    if (![self mapBufferHandle:resp.handle outAddr:&addr outSize:&size] || size < length) {
-        if (addr != 0)
-            [self unmapBufferHandle:resp.handle];
-        struct kmtl_req_hdr dreq;
-        struct kmtl_resp_hdr dresp;
-        memset(&dreq, 0, sizeof(dreq));
-        memset(&dresp, 0, sizeof(dresp));
-        dreq.opcode = KMTL_OP_DESTROY_BUFFER;
-        dreq.handle = resp.handle;
-        [self rpc:&dreq inBuf:NULL inLen:0 resp:&dresp outBuf:NULL outCap:0];
-        return nil;
+    if (!isPrivateZeroBar) {
+        if (![self mapBufferHandle:resp.handle outAddr:&addr outSize:&size] || size < length) {
+            if (addr != 0)
+                [self unmapBufferHandle:resp.handle];
+            struct kmtl_req_hdr dreq;
+            struct kmtl_resp_hdr dresp;
+            memset(&dreq, 0, sizeof(dreq));
+            memset(&dresp, 0, sizeof(dresp));
+            dreq.opcode = KMTL_OP_DESTROY_BUFFER;
+            dreq.handle = resp.handle;
+            [self rpc:&dreq inBuf:NULL inLen:0 resp:&dresp outBuf:NULL outCap:0];
+            return nil;
+        }
     }
 
+    uint64_t allocLen = resp.arg1 ? resp.arg1 : (uint64_t)length;
     KidoMTLBuffer *buf = [[KidoMTLBuffer alloc] initWithDevice:self
                                                         handle:resp.handle
                                                      shmOffset:resp.arg0
-                                                    alignedLen:resp.arg1
+                                                    alignedLen:allocLen
                                                         length:length
                                                     mappedAddr:addr
                                                     mappedSize:size
                                                        options:options];
     if (!buf) {
-        [self unmapBufferHandle:resp.handle];
+        if (!isPrivateZeroBar)
+            [self unmapBufferHandle:resp.handle];
         struct kmtl_req_hdr dreq;
         struct kmtl_resp_hdr dresp;
         memset(&dreq, 0, sizeof(dreq));
@@ -905,10 +1585,18 @@ MTLRemoveDeviceObserver(id observer)
 {
     if (!pointer || length == 0)
         return nil;
+    MTLStorageMode mode = (MTLStorageMode)((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+    if (mode == MTLStorageModePrivate)
+        return nil;
     KidoMTLBuffer *buf = [self newBufferWithLength:length options:options];
     if (!buf)
         return nil;
-    memcpy([buf contents], pointer, length);
+    void *dst = [buf contents];
+    if (!dst) {
+        [buf release];
+        return nil;
+    }
+    memcpy(dst, pointer, length);
     return buf;
 }
 
@@ -990,6 +1678,10 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
         return nil;
 
     void *shmPtr = [buf contents];
+    if (!shmPtr) {
+        [buf release];
+        return nil;
+    }
     memcpy(shmPtr, pointer, length);
 
     BOOL inPlace = NO;
