@@ -262,6 +262,41 @@ KidoMTLDataTypeSize(MTLDataType type)
 
 @end
 
+/* --- MTLLinkedFunctions --- */
+
+@implementation MTLLinkedFunctions
+
+@synthesize functions = _functions;
+@synthesize binaryFunctions = _binaryFunctions;
+@synthesize groups = _groups;
+@synthesize privateFunctions = _privateFunctions;
+
++ (MTLLinkedFunctions *)linkedFunctions
+{
+    return [[[self alloc] init] autorelease];
+}
+
+- (void)dealloc
+{
+    [_functions release];
+    [_binaryFunctions release];
+    [_groups release];
+    [_privateFunctions release];
+    [super dealloc];
+}
+
+- (id)copyWithZone:(NSZone *)zone
+{
+    MTLLinkedFunctions *c = [[MTLLinkedFunctions allocWithZone:zone] init];
+    c.functions = _functions;
+    c.binaryFunctions = _binaryFunctions;
+    c.groups = _groups;
+    c.privateFunctions = _privateFunctions;
+    return c;
+}
+
+@end
+
 /* --- MTLComputePipelineDescriptor --- */
 
 @implementation MTLComputePipelineDescriptor
@@ -273,6 +308,10 @@ KidoMTLDataTypeSize(MTLDataType type)
 @synthesize supportIndirectCommandBuffers = _supportIndirectCommandBuffers;
 @synthesize maxCallStackDepth = _maxCallStackDepth;
 @synthesize requiredThreadsPerThreadgroup = _requiredThreadsPerThreadgroup;
+@synthesize binaryArchives = _binaryArchives;
+@synthesize insertLibraries = _insertLibraries;
+@synthesize preloadedLibraries = _preloadedLibraries;
+@synthesize supportAddingBinaryFunctions = _supportAddingBinaryFunctions;
 
 - (instancetype)init
 {
@@ -287,7 +326,26 @@ KidoMTLDataTypeSize(MTLDataType type)
 {
     [_label release];
     [_computeFunction release];
+    [_linkedFunctions release];
+    [_binaryArchives release];
+    [_insertLibraries release];
+    [_preloadedLibraries release];
     [super dealloc];
+}
+
+- (MTLLinkedFunctions *)linkedFunctions
+{
+    if (!_linkedFunctions)
+        _linkedFunctions = [[MTLLinkedFunctions alloc] init];
+    return _linkedFunctions;
+}
+
+- (void)setLinkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+{
+    if (_linkedFunctions != linkedFunctions) {
+        [_linkedFunctions release];
+        _linkedFunctions = [linkedFunctions copy];
+    }
 }
 
 - (void)reset
@@ -296,9 +354,18 @@ KidoMTLDataTypeSize(MTLDataType type)
     _label = nil;
     [_computeFunction release];
     _computeFunction = nil;
+    [_linkedFunctions release];
+    _linkedFunctions = nil;
+    [_binaryArchives release];
+    _binaryArchives = nil;
+    [_insertLibraries release];
+    _insertLibraries = nil;
+    [_preloadedLibraries release];
+    _preloadedLibraries = nil;
     _threadGroupSizeIsMultipleOfThreadExecutionWidth = NO;
     _maxTotalThreadsPerThreadgroup = 0;
     _supportIndirectCommandBuffers = NO;
+    _supportAddingBinaryFunctions = NO;
     _maxCallStackDepth = 1;
     _requiredThreadsPerThreadgroup.width = 0;
     _requiredThreadsPerThreadgroup.height = 0;
@@ -315,6 +382,12 @@ KidoMTLDataTypeSize(MTLDataType type)
     c.supportIndirectCommandBuffers = _supportIndirectCommandBuffers;
     c.maxCallStackDepth = _maxCallStackDepth;
     c.requiredThreadsPerThreadgroup = _requiredThreadsPerThreadgroup;
+    if (_linkedFunctions)
+        c.linkedFunctions = _linkedFunctions;
+    c.binaryArchives = _binaryArchives;
+    c.insertLibraries = _insertLibraries;
+    c.preloadedLibraries = _preloadedLibraries;
+    c.supportAddingBinaryFunctions = _supportAddingBinaryFunctions;
     return c;
 }
 
@@ -618,21 +691,67 @@ KidoMTLDataTypeSize(MTLDataType type)
 @implementation MTLHeapDescriptor
 
 @synthesize size = _size;
-@synthesize storageMode = _storageMode;
-@synthesize cpuCacheMode = _cpuCacheMode;
-@synthesize hazardTrackingMode = _hazardTrackingMode;
-@synthesize resourceOptions = _resourceOptions;
 @synthesize type = _type;
+@synthesize sparsePageSize = _sparsePageSize;
+@synthesize maxCompatiblePlacementSparsePageSize = _maxCompatiblePlacementSparsePageSize;
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _storageMode = MTLStorageModePrivate;
+        _cpuCacheMode = MTLCPUCacheModeDefaultCache;
+        _hazardTrackingMode = MTLHazardTrackingModeDefault;
+        _resourceOptions = (MTLResourceOptions)(
+            ((NSUInteger)_storageMode << MTLResourceStorageModeShift) |
+            ((NSUInteger)_cpuCacheMode << MTLResourceCPUCacheModeShift) |
+            ((NSUInteger)_hazardTrackingMode << MTLResourceHazardTrackingModeShift));
+        _type = MTLHeapTypeAutomatic;
+    }
+    return self;
+}
+
+- (MTLStorageMode)storageMode { return _storageMode; }
+- (void)setStorageMode:(MTLStorageMode)storageMode
+{
+    _storageMode = storageMode;
+    _resourceOptions = (_resourceOptions & ~MTLResourceStorageModeMask) |
+                       (((NSUInteger)storageMode << MTLResourceStorageModeShift) & MTLResourceStorageModeMask);
+}
+
+- (MTLCPUCacheMode)cpuCacheMode { return _cpuCacheMode; }
+- (void)setCpuCacheMode:(MTLCPUCacheMode)cpuCacheMode
+{
+    _cpuCacheMode = cpuCacheMode;
+    _resourceOptions = (_resourceOptions & ~MTLResourceCPUCacheModeMask) |
+                       (((NSUInteger)cpuCacheMode << MTLResourceCPUCacheModeShift) & MTLResourceCPUCacheModeMask);
+}
+
+- (MTLHazardTrackingMode)hazardTrackingMode { return _hazardTrackingMode; }
+- (void)setHazardTrackingMode:(MTLHazardTrackingMode)hazardTrackingMode
+{
+    _hazardTrackingMode = hazardTrackingMode;
+    _resourceOptions = (_resourceOptions & ~MTLResourceHazardTrackingModeMask) |
+                       (((NSUInteger)hazardTrackingMode << MTLResourceHazardTrackingModeShift) & MTLResourceHazardTrackingModeMask);
+}
+
+- (MTLResourceOptions)resourceOptions { return _resourceOptions; }
+- (void)setResourceOptions:(MTLResourceOptions)resourceOptions
+{
+    _resourceOptions = resourceOptions;
+    _storageMode = (MTLStorageMode)((resourceOptions & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+    _cpuCacheMode = (MTLCPUCacheMode)((resourceOptions & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift);
+    _hazardTrackingMode = (MTLHazardTrackingMode)((resourceOptions & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
+}
 
 - (id)copyWithZone:(NSZone *)zone
 {
     MTLHeapDescriptor *c = [[MTLHeapDescriptor allocWithZone:zone] init];
     c.size = _size;
-    c.storageMode = _storageMode;
-    c.cpuCacheMode = _cpuCacheMode;
-    c.hazardTrackingMode = _hazardTrackingMode;
     c.resourceOptions = _resourceOptions;
     c.type = _type;
+    c.sparsePageSize = _sparsePageSize;
+    c.maxCompatiblePlacementSparsePageSize = _maxCompatiblePlacementSparsePageSize;
     return c;
 }
 
@@ -947,12 +1066,14 @@ KidoMTLDataTypeSize(MTLDataType type)
         _device = [device retain];
         _label = [desc.label copy];
         _allocations = [[NSMutableArray alloc] init];
+        pthread_mutex_init(&_lock, NULL);
     }
     return self;
 }
 
 - (void)dealloc
 {
+    pthread_mutex_destroy(&_lock);
     [_allocations release];
     [_label release];
     [_device release];
@@ -961,29 +1082,97 @@ KidoMTLDataTypeSize(MTLDataType type)
 
 - (id)device { return _device; }
 - (NSString *)label { return _label; }
-- (uint64_t)allocatedSize { return 0; }
-- (NSUInteger)allocationCount { return [_allocations count]; }
-- (NSArray *)allAllocations { return [[_allocations copy] autorelease]; }
-- (BOOL)containsAllocation:(id)allocation { return [_allocations containsObject:allocation]; }
-- (void)addAllocation:(id)allocation { if (allocation) [_allocations addObject:allocation]; }
+
+- (uint64_t)allocatedSize
+{
+    uint64_t total = 0;
+    pthread_mutex_lock(&_lock);
+    NSUInteger n = [_allocations count];
+    for (NSUInteger i = 0; i < n; i++) {
+        id alloc = [_allocations objectAtIndex:i];
+        if ([alloc respondsToSelector:@selector(allocatedSize)])
+            total += (uint64_t)[alloc allocatedSize];
+    }
+    pthread_mutex_unlock(&_lock);
+    return total;
+}
+
+- (NSUInteger)allocationCount
+{
+    pthread_mutex_lock(&_lock);
+    NSUInteger n = [_allocations count];
+    pthread_mutex_unlock(&_lock);
+    return n;
+}
+
+- (NSArray *)allAllocations
+{
+    pthread_mutex_lock(&_lock);
+    NSArray *copy = [_allocations copy];
+    pthread_mutex_unlock(&_lock);
+    return [copy autorelease];
+}
+
+- (BOOL)containsAllocation:(id)allocation
+{
+    if (!allocation)
+        return NO;
+    pthread_mutex_lock(&_lock);
+    BOOL found = [_allocations containsObject:allocation];
+    pthread_mutex_unlock(&_lock);
+    return found;
+}
+
+- (void)addAllocation:(id)allocation
+{
+    if (!allocation)
+        return;
+    pthread_mutex_lock(&_lock);
+    if (![_allocations containsObject:allocation])
+        [_allocations addObject:allocation];
+    pthread_mutex_unlock(&_lock);
+}
+
 - (void)addAllocations:(const id *)allocations count:(NSUInteger)count
 {
-    if (!allocations)
+    if (!allocations || count == 0)
         return;
+    pthread_mutex_lock(&_lock);
     for (NSUInteger i = 0; i < count; i++) {
-        if (allocations[i]) [_allocations addObject:allocations[i]];
+        if (allocations[i] && ![_allocations containsObject:allocations[i]])
+            [_allocations addObject:allocations[i]];
     }
+    pthread_mutex_unlock(&_lock);
 }
-- (void)removeAllocation:(id)allocation { if (allocation) [_allocations removeObject:allocation]; }
+
+- (void)removeAllocation:(id)allocation
+{
+    if (!allocation)
+        return;
+    pthread_mutex_lock(&_lock);
+    [_allocations removeObject:allocation];
+    pthread_mutex_unlock(&_lock);
+}
+
 - (void)removeAllocations:(const id *)allocations count:(NSUInteger)count
 {
-    if (!allocations)
+    if (!allocations || count == 0)
         return;
+    pthread_mutex_lock(&_lock);
     for (NSUInteger i = 0; i < count; i++) {
-        if (allocations[i]) [_allocations removeObject:allocations[i]];
+        if (allocations[i])
+            [_allocations removeObject:allocations[i]];
     }
+    pthread_mutex_unlock(&_lock);
 }
-- (void)removeAllAllocations { [_allocations removeAllObjects]; }
+
+- (void)removeAllAllocations
+{
+    pthread_mutex_lock(&_lock);
+    [_allocations removeAllObjects];
+    pthread_mutex_unlock(&_lock);
+}
+
 - (void)commit {}
 - (void)requestResidency {}
 - (void)endResidency {}

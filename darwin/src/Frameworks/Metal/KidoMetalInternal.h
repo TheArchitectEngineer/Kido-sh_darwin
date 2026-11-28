@@ -414,6 +414,26 @@ KMTL_EXPORT
 - (const KidoFuncConstEntry *)kidoConstantEntries;
 @end
 
+typedef NS_ENUM(NSInteger, MTLHeapType) {
+    MTLHeapTypeAutomatic = 0,
+    MTLHeapTypePlacement = 1,
+    MTLHeapTypeSparse    = 2,
+};
+
+KMTL_EXPORT
+@interface MTLLinkedFunctions : NSObject <NSCopying> {
+    NSArray *_functions;
+    NSArray *_binaryFunctions;
+    NSDictionary *_groups;
+    NSArray *_privateFunctions;
+}
++ (MTLLinkedFunctions *)linkedFunctions;
+@property (nonatomic, copy) NSArray *functions;
+@property (nonatomic, copy) NSArray *binaryFunctions;
+@property (nonatomic, copy) NSDictionary *groups;
+@property (nonatomic, copy) NSArray *privateFunctions;
+@end
+
 KMTL_EXPORT
 @interface MTLComputePipelineDescriptor : NSObject <NSCopying> {
     NSString *_label;
@@ -423,6 +443,11 @@ KMTL_EXPORT
     BOOL _supportIndirectCommandBuffers;
     NSUInteger _maxCallStackDepth;
     MTLSize _requiredThreadsPerThreadgroup;
+    MTLLinkedFunctions *_linkedFunctions;
+    NSArray *_binaryArchives;
+    NSArray *_insertLibraries;
+    NSArray *_preloadedLibraries;
+    BOOL _supportAddingBinaryFunctions;
 }
 @property (nonatomic, copy) NSString *label;
 @property (nonatomic, retain) id computeFunction;
@@ -431,6 +456,11 @@ KMTL_EXPORT
 @property (nonatomic) BOOL supportIndirectCommandBuffers;
 @property (nonatomic) NSUInteger maxCallStackDepth;
 @property (nonatomic) MTLSize requiredThreadsPerThreadgroup;
+@property (nonatomic, copy) MTLLinkedFunctions *linkedFunctions;
+@property (nonatomic, copy) NSArray *binaryArchives;
+@property (nonatomic, copy) NSArray *insertLibraries;
+@property (nonatomic, copy) NSArray *preloadedLibraries;
+@property (nonatomic) BOOL supportAddingBinaryFunctions;
 - (void)reset;
 @end
 
@@ -545,19 +575,26 @@ KMTL_EXPORT
     MTLCPUCacheMode _cpuCacheMode;
     MTLHazardTrackingMode _hazardTrackingMode;
     MTLResourceOptions _resourceOptions;
-    NSInteger _type;
+    MTLHeapType _type;
+    NSInteger _sparsePageSize;
+    NSInteger _maxCompatiblePlacementSparsePageSize;
 }
 @property (nonatomic) NSUInteger size;
 @property (nonatomic) MTLStorageMode storageMode;
 @property (nonatomic) MTLCPUCacheMode cpuCacheMode;
 @property (nonatomic) MTLHazardTrackingMode hazardTrackingMode;
 @property (nonatomic) MTLResourceOptions resourceOptions;
-@property (nonatomic) NSInteger type;
+@property (nonatomic) MTLHeapType type;
+@property (nonatomic) NSInteger sparsePageSize;
+@property (nonatomic) NSInteger maxCompatiblePlacementSparsePageSize;
 @end
 
 /* --- Apple Metal Protocol Declarations (for conformsToProtocol:) --- */
 
 @protocol MTLAllocation <NSObject>
+@end
+
+@protocol MTLHeap <MTLAllocation>
 @end
 
 @protocol MTLResource <MTLAllocation>
@@ -604,6 +641,7 @@ KMTL_EXPORT
 
 /* --- Internal Concrete Classes --- */
 
+@class KidoMTLHeap;
 @class KidoMTLBuffer;
 @class KidoMTLLibrary;
 @class KidoMTLFunction;
@@ -708,12 +746,33 @@ KMTL_EXPORT
     KidoMTLDevice *_device;
     NSString *_label;
     NSMutableArray *_allocations;
+    pthread_mutex_t _lock;
 }
 - (instancetype)initWithDevice:(KidoMTLDevice *)device descriptor:(MTLResidencySetDescriptor *)desc;
 @end
 
+@interface KidoMTLHeap : NSObject <MTLHeap> {
+    KidoMTLDevice *_device;
+    NSString *_label;
+    NSUInteger _size;
+    NSUInteger _usedSize;
+    MTLStorageMode _storageMode;
+    MTLCPUCacheMode _cpuCacheMode;
+    MTLHazardTrackingMode _hazardTrackingMode;
+    MTLResourceOptions _resourceOptions;
+    MTLHeapType _type;
+    MTLPurgeableState _purgeableState;
+    pthread_mutex_t _lock;
+}
+- (instancetype)initWithDevice:(KidoMTLDevice *)device descriptor:(MTLHeapDescriptor *)descriptor;
+- (void)kidoReleaseBytes:(NSUInteger)bytes;
+@end
+
 @interface KidoMTLBuffer : NSObject <MTLBuffer> {
     KidoMTLDevice *_device;
+    KidoMTLHeap *_heap;
+    NSUInteger _heapOffset;
+    NSUInteger _heapCharge;
     uint64_t _handle;
     uint64_t _shmOffset;
     uint64_t _alignedLen;
@@ -736,6 +795,7 @@ KMTL_EXPORT
                     mappedAddr:(mach_vm_address_t)mappedAddr
                     mappedSize:(mach_vm_size_t)mappedSize
                        options:(MTLResourceOptions)options;
+- (void)kidoAttachHeap:(KidoMTLHeap *)heap offset:(NSUInteger)offset charge:(NSUInteger)charge;
 - (void)setNoCopyPointer:(void *)ptr length:(NSUInteger)len inPlace:(BOOL)inPlace writable:(BOOL)writable deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (BOOL)hasNoCopyPointer;
 - (void)syncFromNoCopy;

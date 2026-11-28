@@ -22,8 +22,9 @@ extern kern_return_t mach_vm_remap(vm_map_t target_task,
                                    vm_inherit_t inheritance);
 
 enum {
-    kErrorBufCap  = 65536,
-    kLibOutBufCap = 262144,
+    kErrorBufCap     = 65536,
+    kSrcLibOutBufCap = 262144,
+    kLibOutBufCap    = KMTL_MAX_OUT_PAYLOAD,
 };
 
 static NSArray *
@@ -764,6 +765,165 @@ MTLRemoveDeviceObserver(id observer)
     [toRelease release];
 }
 
+/* --- KidoMTLHeap --- */
+
+@implementation KidoMTLHeap
+
+- (instancetype)initWithDevice:(KidoMTLDevice *)device descriptor:(MTLHeapDescriptor *)descriptor
+{
+    self = [super init];
+    if (self) {
+        _device = [device retain];
+        NSUInteger pageAlign = [_device deviceInfo]->host_page_size ?: 16384;
+        NSUInteger reqSize = descriptor.size;
+        if (reqSize > NSUIntegerMax - (pageAlign - 1))
+            _size = reqSize;
+        else
+            _size = (reqSize + pageAlign - 1) & ~(pageAlign - 1);
+        _usedSize = 0;
+        _storageMode = descriptor.storageMode;
+        _cpuCacheMode = descriptor.cpuCacheMode;
+        _hazardTrackingMode = descriptor.hazardTrackingMode;
+        _resourceOptions = descriptor.resourceOptions;
+        _type = descriptor.type;
+        _purgeableState = MTLPurgeableStateNonVolatile;
+        pthread_mutex_init(&_lock, NULL);
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    pthread_mutex_destroy(&_lock);
+    [_label release];
+    [_device release];
+    [super dealloc];
+}
+
+- (void)kidoReleaseBytes:(NSUInteger)bytes
+{
+    if (bytes == 0)
+        return;
+    pthread_mutex_lock(&_lock);
+    _usedSize = (_usedSize >= bytes) ? (_usedSize - bytes) : 0;
+    pthread_mutex_unlock(&_lock);
+}
+
+- (id)device { return _device; }
+
+- (NSString *)label
+{
+    pthread_mutex_lock(&_lock);
+    NSString *copy = [_label copy];
+    pthread_mutex_unlock(&_lock);
+    return [copy autorelease];
+}
+
+- (void)setLabel:(NSString *)label
+{
+    NSString *copy = [label copy];
+    pthread_mutex_lock(&_lock);
+    NSString *old = _label;
+    _label = copy;
+    pthread_mutex_unlock(&_lock);
+    [old release];
+}
+
+- (NSUInteger)size { return _size; }
+- (NSUInteger)currentAllocatedSize { return _size; }
+- (NSUInteger)allocatedSize { return _size; }
+
+- (NSUInteger)usedSize
+{
+    pthread_mutex_lock(&_lock);
+    NSUInteger used = _usedSize;
+    pthread_mutex_unlock(&_lock);
+    return used;
+}
+
+- (MTLStorageMode)storageMode { return _storageMode; }
+- (MTLCPUCacheMode)cpuCacheMode { return _cpuCacheMode; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return _hazardTrackingMode; }
+- (MTLResourceOptions)resourceOptions { return _resourceOptions; }
+- (MTLHeapType)type { return _type; }
+
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+    pthread_mutex_lock(&_lock);
+    MTLPurgeableState prev = _purgeableState;
+    if (state != MTLPurgeableStateKeepCurrent)
+        _purgeableState = state;
+    pthread_mutex_unlock(&_lock);
+    return prev;
+}
+
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+    pthread_mutex_lock(&_lock);
+    NSUInteger rem = (_size > _usedSize) ? (_size - _usedSize) : 0;
+    pthread_mutex_unlock(&_lock);
+    NSUInteger pageAlign = [_device deviceInfo]->host_page_size ?: 16384;
+    NSUInteger effAlign = alignment > pageAlign ? alignment : pageAlign;
+    if (effAlign > 1)
+        rem = (rem / effAlign) * effAlign;
+    return rem;
+}
+
+- (id)kidoNewBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset checkOffset:(BOOL)checkOffset
+{
+    if (length == 0)
+        return nil;
+    if (checkOffset && (offset > _size || length > _size - offset))
+        return nil;
+
+    NSUInteger pageAlign = [_device deviceInfo]->host_page_size ?: 16384;
+    if (length > NSUIntegerMax - (pageAlign - 1))
+        return nil;
+    NSUInteger charge = (length + pageAlign - 1) & ~(pageAlign - 1);
+
+    pthread_mutex_lock(&_lock);
+    if (charge > _size || _usedSize > _size - charge) {
+        pthread_mutex_unlock(&_lock);
+        return nil;
+    }
+    _usedSize += charge;
+    pthread_mutex_unlock(&_lock);
+
+    MTLResourceOptions effectiveOptions = options;
+    if ((effectiveOptions & MTLResourceHazardTrackingModeMask) == 0 &&
+        _hazardTrackingMode != MTLHazardTrackingModeDefault) {
+        effectiveOptions |= (((NSUInteger)_hazardTrackingMode << MTLResourceHazardTrackingModeShift) &
+                             MTLResourceHazardTrackingModeMask);
+    }
+
+    KidoMTLBuffer *buf = [_device newBufferWithLength:length options:effectiveOptions];
+    if (!buf) {
+        [self kidoReleaseBytes:charge];
+        return nil;
+    }
+    [buf kidoAttachHeap:self offset:offset charge:charge];
+    return buf;
+}
+
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+    return [self kidoNewBufferWithLength:length options:options offset:0 checkOffset:NO];
+}
+
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
+{
+    return [self kidoNewBufferWithLength:length options:options offset:offset checkOffset:YES];
+}
+
+- (id)newTextureWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
+- (id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset { (void)descriptor; (void)offset; return nil; }
+- (id)newAccelerationStructureWithSize:(NSUInteger)size { (void)size; return nil; }
+- (id)newAccelerationStructureWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
+- (id)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset { (void)size; (void)offset; return nil; }
+- (id)newAccelerationStructureWithDescriptor:(id)descriptor offset:(NSUInteger)offset { (void)descriptor; (void)offset; return nil; }
+
+@end
+
 /* --- KidoMTLBuffer --- */
 
 @implementation KidoMTLBuffer
@@ -790,6 +950,16 @@ MTLRemoveDeviceObserver(id observer)
         [_device adjustAllocatedSize:(int64_t)alignedLen];
     }
     return self;
+}
+
+- (void)kidoAttachHeap:(KidoMTLHeap *)heap offset:(NSUInteger)offset charge:(NSUInteger)charge
+{
+    if (_heap != heap) {
+        [_heap release];
+        _heap = [heap retain];
+    }
+    _heapOffset = offset;
+    _heapCharge = charge;
 }
 
 - (void)setNoCopyPointer:(void *)ptr length:(NSUInteger)len inPlace:(BOOL)inPlace writable:(BOOL)writable deallocator:(void (^)(void *, NSUInteger))deallocator
@@ -879,6 +1049,12 @@ MTLRemoveDeviceObserver(id observer)
         Block_release(_deallocator);
         _deallocator = NULL;
     }
+    if (_heap) {
+        [_heap kidoReleaseBytes:_heapCharge];
+        [_heap release];
+        _heap = nil;
+        _heapCharge = 0;
+    }
     [_label release];
     [_device release];
     [super dealloc];
@@ -900,8 +1076,8 @@ MTLRemoveDeviceObserver(id observer)
     return (MTLGPUAddress)(0x100000000ULL + _shmOffset);
 }
 - (id)device { return _device; }
-- (id)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
+- (id)heap { return _heap; }
+- (NSUInteger)heapOffset { return _heapOffset; }
 - (id)remoteStorageBuffer { return nil; }
 - (NSInteger)sparseBufferTier { return 0; }
 - (MTLResourceOptions)resourceOptions { return _options; }
@@ -1281,7 +1457,15 @@ MTLRemoveDeviceObserver(id observer)
         _leaseMinNs = slotInfo->lease_min_ns;
         _info.name[sizeof(_info.name) - 1] = '\0';
         _name = [[NSString alloc] initWithUTF8String:_info.name[0] ? _info.name : "VirtioMetal GPU"];
-        NSString *archName = (_info.gpu_family_mask & KMTL_FAM_APPLE1) ? @"applegpu_g16p" : @"kido_vulkan_gpu";
+        NSString *archName = @"kido_vulkan_gpu";
+        if (_info.gpu_family_mask & KMTL_FAM_APPLE10)
+            archName = @"applegpu_g17p";
+        else if (_info.gpu_family_mask & KMTL_FAM_APPLE9)
+            archName = @"applegpu_g16p";
+        else if (_info.gpu_family_mask & KMTL_FAM_APPLE8)
+            archName = @"applegpu_g14p";
+        else if (_info.gpu_family_mask & KMTL_FAM_APPLE1)
+            archName = @"applegpu_g13p";
         _architecture = [[MTLArchitecture alloc] initWithName:archName];
     }
     return self;
@@ -1831,7 +2015,7 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     }
     free(kStrs); free(vStrs); free(kLens); free(vLens); [tempStrings release];
 
-    char *outBuf = (char *)malloc(kLibOutBufCap);
+    char *outBuf = (char *)malloc(kSrcLibOutBufCap);
     struct kmtl_req_hdr req;
     struct kmtl_resp_hdr resp;
     memset(&req, 0, sizeof(req));
@@ -1843,7 +2027,7 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
                            inLen:(uint32_t)totalLen
                             resp:&resp
                           outBuf:outBuf
-                          outCap:outBuf ? kLibOutBufCap : 0];
+                          outCap:outBuf ? kSrcLibOutBufCap : 0];
     free(payload);
 
     if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0) {
@@ -2083,6 +2267,14 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     return pso;
 }
 
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error
+{
+    return [self newComputePipelineStateWithDescriptor:descriptor
+                                               options:MTLPipelineOptionNone
+                                            reflection:NULL
+                                                 error:error];
+}
+
 - (id)newComputePipelineStateWithFunction:(id)computeFunction
                                   options:(MTLPipelineOption)options
                                reflection:(MTLComputePipelineReflection **)reflection
@@ -2198,7 +2390,18 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
 
 - (id)newEvent { return [[KidoMTLEvent alloc] initWithDevice:self]; }
 - (id)newSharedEvent { return [[KidoMTLSharedEvent alloc] initWithDevice:self]; }
+- (id)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle
+{
+    (void)sharedEventHandle;
+    return [[KidoMTLSharedEvent alloc] initWithDevice:self];
+}
 - (id)newFence { return [[KidoMTLFence alloc] initWithDevice:self]; }
+- (id)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
+{
+    if (!descriptor || descriptor.size == 0)
+        return nil;
+    return [[KidoMTLHeap alloc] initWithDevice:self descriptor:descriptor];
+}
 - (id)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)desc error:(NSError **)error
 {
     if (error)

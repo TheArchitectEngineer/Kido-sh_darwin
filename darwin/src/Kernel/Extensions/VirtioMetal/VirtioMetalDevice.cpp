@@ -25,7 +25,7 @@ enum {
     kWaitSliceMs      = 50,
     kSpinUs           = 50,
     kMaxSegBytes      = 0x40000000u,
-    kMaxWiredBytes    = 128u * 1024u * 1024u,
+    kMaxWiredBytes    = 512u * 1024u * 1024u,
 };
 
 struct VirtioMetalSlot {
@@ -859,6 +859,7 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
     bool allowDeviceTimeout = (req->opcode != KMTL_OP_WAIT_QUEUE &&
                                req->opcode != KMTL_OP_COMMIT_COMMAND_BUFFER &&
                                req->opcode != KMTL_OP_CREATE_LIBRARY_SOURCE &&
+                               req->opcode != KMTL_OP_CREATE_LIBRARY_DATA &&
                                req->opcode != KMTL_OP_CREATE_COMPUTE_PIPELINE &&
                                req->opcode != KMTL_OP_CREATE_FUNCTION &&
                                req->opcode != KMTL_OP_DESTROY_QUEUE &&
