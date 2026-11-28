@@ -98,15 +98,34 @@ let
     mkdir -p $out/private/var/db
     touch $out/private/var/db/.launchd_no_per_user $out/private/var/db/.launchd_keep_tmp
   '';
-  # Default kl repository configuration. os_version and os_build are left unset so
-  # kl reads ProductVersion and ProductBuildVersion from SystemVersion.plist as a
-  # single source of truth, and arch is detected from hw.optional.arm.FEAT_PAuth.
-  klConfig = pkgs.runCommand "kido-kl-config-0.1" { } ''
-    mkdir -p $out/etc
+  # Default kl repository configuration and production 2-of-3 TUF root bootstrap.
+  # os_version and os_build are left unset so kl reads ProductVersion and
+  # ProductBuildVersion from SystemVersion.plist as a single source of truth,
+  # and arch is detected from hw.optional.arm.FEAT_PAuth.
+  klConfig = pkgs.runCommand "kido-kl-config-0.1" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    mkdir -p $out/etc/kl
+    install -m 644 ${./kl-root.1.json} $out/etc/kl/root.1.json
+    python3 - "$out/etc/kl/root.1.json" <<'PY'
+import json, os, sys
+
+path = sys.argv[1]
+st = os.lstat(path)
+if os.path.islink(path) or st.st_size == 0 or st.st_size > 256 * 1024:
+    raise SystemExit(f"ERROR: invalid kl root file size or type: {path} ({st.st_size} bytes)")
+doc = json.loads(open(path, encoding="utf-8").read())
+if doc.get("schema") != "kido-kl-root-envelope-v1":
+    raise SystemExit(f"ERROR: unexpected kl root schema: {doc.get('schema')!r}")
+sigs = doc.get("signatures")
+if not isinstance(sigs, list) or len(sigs) == 0:
+    raise SystemExit("ERROR: kl root envelope has no signatures")
+if not isinstance(doc.get("payload"), str) or not doc["payload"]:
+    raise SystemExit("ERROR: kl root envelope has empty payload")
+PY
     cat > $out/etc/kl.conf <<'EOF'
 repo = https://kl.kido.sh
 kl_version = v1
 channel = latest
+root_bootstrap = /etc/kl/root.1.json
 EOF
     chmod 644 $out/etc/kl.conf
   '';
