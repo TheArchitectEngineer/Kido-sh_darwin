@@ -123,6 +123,10 @@ stdenv.mkDerivation {
     for compat in libresolv.9 libresolv libbsm.0 libbsm; do
       ln -sf libSystem.B.dylib "$staging/usr/lib/$compat.dylib"
     done
+    # Legacy compatibility names re-exported by libSystem on macOS
+    for compat in libpoll libproc libdbm libgcc_s.1 librpcsvc libmx.A libmx; do
+      ln -sf libSystem.B.dylib "$staging/usr/lib/$compat.dylib"
+    done
 
     # headers, static libraries, pkg-config files and the kernel's link kit: nothing compiles in a container
     rm -rf "$staging/pd-guest-headers"

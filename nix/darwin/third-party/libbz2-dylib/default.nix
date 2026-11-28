@@ -57,6 +57,7 @@ stdenv.mkDerivation {
     mkdir -p $out/usr/lib
     cp libbz2.1.0.dylib $out/usr/lib/
     ln -sf libbz2.1.0.dylib $out/usr/lib/libbz2.dylib
+    ln -sf libbz2.1.0.dylib $out/usr/lib/libbz2.1.0.8.dylib
     runHook postInstall
   '';
 

@@ -47,7 +47,7 @@ stdenv.mkDerivation {
       -Wl,-platform_version,macos,26.5,26.5 \
       -install_name /usr/lib/libz.1.dylib \
       -compatibility_version 1.0.0 \
-      -current_version 1.2.11 \
+      -current_version 1.2.12 \
       -lSystem \
       obj/*.o \
       -o libz.1.dylib
@@ -59,7 +59,9 @@ stdenv.mkDerivation {
     runHook preInstall
     mkdir -p $out/usr/lib
     cp libz.1.dylib $out/usr/lib/
-    ln -sf libz.1.dylib $out/usr/lib/libz.dylib
+    for alias in libz.dylib libz.1.2.12.dylib libz.1.2.11.dylib libz.1.2.8.dylib libz.1.2.5.dylib libz.1.1.3.dylib; do
+      ln -sf libz.1.dylib "$out/usr/lib/$alias"
+    done
     runHook postInstall
   '';
 
