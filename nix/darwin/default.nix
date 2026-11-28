@@ -239,6 +239,9 @@ let
     src = coreServicesSource;
     corefoundation = coreFoundationArm64Build;
   };
+  compatStubsArm64eBuild = mkArm64Build ./apple/compat-stubs.nix {
+    arch = "arm64e";
+  };
   metalArm64Build = mkArm64Build ./apple/metal.nix {
     src = metalSource;
     libobjc = libobjcArm64Build;
@@ -546,6 +549,7 @@ in
     arm64eTestsBuild
     kernelSource
     certificatesBundleBuild
+    compatStubsArm64eBuild
     coreServicesArm64Build
     curlArm64Build
     expatArm64eBuild

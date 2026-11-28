@@ -34,6 +34,8 @@
         inherit (image) image oci disk rootfs kc loader agent kl sbom;
         kernel = darwin.kernelArm64VirtBuild;
         kexts = darwin.kextsArm64Build;
+        libsystem = darwin.libSystemArm64Build;
+        compat-stubs = darwin.compatStubsArm64eBuild;
         metal = darwin.metalArm64Build;
         arm64e-tests = darwin.arm64eTestsBuild;
         curl = darwin.curlArm64Build;

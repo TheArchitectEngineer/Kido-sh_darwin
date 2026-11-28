@@ -7,6 +7,7 @@ let
   inherit (darwin)
     kernelSource
     certificatesBundleBuild
+    compatStubsArm64eBuild
     coreServicesArm64Build
     curlArm64Build
     expatArm64eBuild
@@ -144,7 +145,7 @@ EOF
     baseSystem = containerBaseSystemArm64;
     extraPackages = [
       zshArm64Build iconvArm64eBuild toyboxArm64Build
-      securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build metalArm64Build
+      securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build
       libzDylibArm64Build libbz2DylibArm64eBuild liblzmaDylibArm64eBuild libutilArm64eBuild
       xcselectArm64eBuild swVersArm64Build
       ncursesDylibArm64Build libeditArm64Build curlArm64Build

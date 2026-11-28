@@ -419,6 +419,15 @@ let
       where = "/System/Library/Frameworks/Metal.framework";
     }
     {
+      name = "compat-stubs";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "LIBRARY";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/usr/lib/libdtrace.dylib, /System/Library/Frameworks/{QuartzCore,Carbon,Cocoa}.framework";
+    }
+    {
       name = "libxcselect";
       version = xcselect.version;
       spdx = "Apache-2.0";
