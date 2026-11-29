@@ -60,6 +60,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Kernel/Extensions/VirtioFS/**` | `Apache-2.0` | kido's virtio-fs client |
 | `darwin/src/Kernel/Extensions/VirtioFS/fuse.h` | `BSD-2-Clause` | Linux 7.3's include/uapi/linux/fuse.h, FUSE 7.46, used under its BSD-2-Clause option. The header also offers `GPL-2.0 WITH Linux-syscall-note` |
 | `darwin/src/Kernel/Extensions/VirtioMetal/**` | `Apache-2.0` | kido's virtio-metal GPU passthrough driver |
+| `darwin/src/Kernel/Extensions/VirtioRNG/**` | `Apache-2.0` | kido's virtio-rng entropy driver |
 | `darwin/external/corecrypto/**` | `MPL-2.0` | NeoDarwin's corecrypto as forked by PureDarwin. Also `Brian-Gladman-3-Clause` (ccaes/src/gladman), `SSLeay-standalone` (Eric Young's code in cccast, ccrc4, ccsha1), `LicenseRef-Public-Domain` (LibTomCrypt-derived code), `APSL-2.0` (two xnu headers) |
 | `darwin/src/Libraries/libSystem/libc/**` | `APSL-2.0` | Libc-1439.141.1 with FreeBSD and NetBSD code. Also `APSL-1.0`, `APSL-1.1`, `BSD-2-Clause`, `BSD-2-Clause-FreeBSD`, `BSD-3-Clause`, `BSD-4-Clause`, `BSD-4-Clause-UC`, `ISC`, `CMU-Mach`, `HPND`, `dtoa`, `CDDL-1.0`, `Apache-2.0`, `MPL-2.0 OR BSD-2-Clause`, `LicenseRef-Public-Domain` |
 | `darwin/src/Libraries/libSystem/libc/libm/openlibm/**` | `BSD-2-Clause` | openlibm; see its LICENSE.md. Also `BSD-3-Clause`, `ISC`, `MIT`, `LicenseRef-Public-Domain`. kido's src/kido_fenv_arm64.c and src/kido_simd_math_arm64.c are `Apache-2.0` |

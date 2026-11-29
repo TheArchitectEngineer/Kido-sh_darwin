@@ -27,6 +27,7 @@ let
     "IOVirtIONet"
     "VirtioFS"
     "VirtioMetal"
+    "VirtioRNG"
     "PDWatchdog"
     "PDDiskImages2"
     "PDLifs"

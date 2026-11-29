@@ -182,6 +182,15 @@ let
       supplier = "Organization: The kido authors";
       where = "VirtioMetal.kext";
     }
+    {
+      name = "VirtioRNG";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "LIBRARY";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "VirtioRNG.kext";
+    }
 
     # Apple / Darwin core libraries and frameworks
     {
