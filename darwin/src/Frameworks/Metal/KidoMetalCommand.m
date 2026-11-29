@@ -10,6 +10,9 @@
 enum {
     kCmdErrorBufCap = 8192,
     kFlushBatchCap  = 32,
+    kKidoSubmitFinal = 0,
+    kKidoSubmitDeferWait = 1,
+    kKidoSubmitIntermediate = 2,
 };
 
 typedef struct {
@@ -127,20 +130,38 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         KidoMTLSharedEvent *deferredEvent = nil;
         uint64_t deferredValue = 0;
         KidoMTLCommandBuffer *deferredCB = nil;
+        KidoMTLCommandBuffer *interCB = nil;
+        uint64_t interSeq = 0;
+        NSArray *interSigs = nil;
+        BOOL interFail = NO;
 
         while (count < kFlushBatchCap && _pendingCount > 0 && _pending[0].ready) {
+            if (_pending[0].waitingOnEvent)
+                break;
             KidoMTLCommandBuffer *head = _pending[0].cb;
             id waitEvObj = nil;
             uint64_t waitVal = 0;
-            if ([head kidoPeekNextWaitEvent:&waitEvObj value:&waitVal]) {
-                if (!_pending[0].waitingOnEvent) {
-                    _pending[0].waitingOnEvent = YES;
-                    deferredEvent = (KidoMTLSharedEvent *)waitEvObj;
-                    deferredValue = waitVal;
-                    deferredCB = [head retain];
-                } else {
-                    [waitEvObj release];
-                }
+            uint64_t sliceSeq = 0;
+            NSArray *sliceSigs = nil;
+            BOOL sliceFail = NO;
+            int act = [head kidoPrepareNextSubmissionWithWaitEvent:&waitEvObj
+                                                         waitValue:&waitVal
+                                                      interSeqOut:&sliceSeq
+                                                    interSigsOut:&sliceSigs
+                                                    interFailOut:&sliceFail];
+            if (act == kKidoSubmitDeferWait) {
+                _pending[0].waitingOnEvent = YES;
+                deferredEvent = (KidoMTLSharedEvent *)waitEvObj;
+                deferredValue = waitVal;
+                deferredCB = [head retain];
+                break;
+            }
+            if (act == kKidoSubmitIntermediate) {
+                _pending[0].waitingOnEvent = YES;
+                interCB = [head retain];
+                interSeq = sliceSeq;
+                interSigs = sliceSigs;
+                interFail = sliceFail;
                 break;
             }
 
@@ -156,7 +177,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
             count++;
         }
 
-        BOOL moreReady = (!deferredEvent && _pendingCount > 0 && _pending[0].ready && !_pending[0].waitingOnEvent);
+        BOOL moreReady = (!deferredEvent && !interCB && _pendingCount > 0 && _pending[0].ready && !_pending[0].waitingOnEvent);
         if (count > 0)
             pthread_cond_broadcast(&_submitCond);
         pthread_mutex_unlock(&_submitLock);
@@ -165,6 +186,22 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
             if (batch[i].needAsync)
                 [batch[i].cb kidoStartAsyncWaitWithSeq:batch[i].seq];
             [batch[i].cb release];
+        }
+
+        if (interCB) {
+            [self retain];
+            dispatch_async([self kidoDispatchQueue], ^{
+                @autoreleasepool {
+                    [interCB kidoCompleteIntermediateSliceSeq:interSeq
+                                                      signals:interSigs
+                                                 submitFailed:interFail];
+                    [interSigs release];
+                    [self kidoResumeAfterEventForCommandBuffer:interCB];
+                    [interCB release];
+                    [self release];
+                }
+            });
+            return;
         }
 
         if (deferredEvent) {
@@ -353,6 +390,8 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
 @interface KidoEventOp : NSObject {
 @public
+    BOOL isWait;
+    size_t streamOffset;
     KidoMTLSharedEvent *event;
     uint64_t value;
 }
@@ -381,7 +420,6 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
             _retainedObjects = [[NSMutableArray alloc] init];
         _syncInBuffers = [[NSMutableArray alloc] init];
         _writeBackOps = [[NSMutableArray alloc] init];
-        _waitEvents = [[NSMutableArray alloc] init];
         _signalEvents = [[NSMutableArray alloc] init];
         pthread_mutex_init(&_lock, NULL);
         _doneGroup = dispatch_group_create();
@@ -406,7 +444,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         dispatch_release(_doneGroup);
     pthread_mutex_destroy(&_lock);
     [_signalEvents release];
-    [_waitEvents release];
+    [_eventSteps release];
     [_writeBackOps release];
     [_syncInBuffers release];
     [_retainedObjects release];
@@ -556,13 +594,42 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 {
     size_t padded = (hdrLen + extraLen + 7u) & ~(size_t)7u;
     size_t pad = padded - (hdrLen + extraLen);
-    [self kidoAppendBytes:cmd length:hdrLen];
-    if (extra && extraLen > 0)
-        [self kidoAppendBytes:extra length:extraLen];
-    if (pad > 0) {
-        static const uint8_t zeros[8] = { 0 };
-        [self kidoAppendBytes:zeros length:pad];
+    if (padded == 0)
+        return;
+    pthread_mutex_lock(&_lock);
+    if (_committed || _streamOverflow) {
+        pthread_mutex_unlock(&_lock);
+        return;
     }
+    if (padded > KMTL_MAX_CMD_PAYLOAD || _streamLen > KMTL_MAX_CMD_PAYLOAD - padded) {
+        _streamOverflow = YES;
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    if (_streamLen + padded > _streamCap) {
+        size_t newCap = _streamCap ? (_streamCap * 2) : 4096;
+        while (newCap < _streamLen + padded)
+            newCap *= 2;
+        if (newCap > KMTL_MAX_CMD_PAYLOAD)
+            newCap = KMTL_MAX_CMD_PAYLOAD;
+        uint8_t *nb = (uint8_t *)realloc(_stream, newCap);
+        if (!nb) {
+            _streamOverflow = YES;
+            pthread_mutex_unlock(&_lock);
+            return;
+        }
+        _stream = nb;
+        _streamCap = newCap;
+    }
+    uint8_t *dst = _stream + _streamLen;
+    if (hdrLen > 0)
+        memcpy(dst, cmd, hdrLen);
+    if (extra && extraLen > 0)
+        memcpy(dst + hdrLen, extra, extraLen);
+    if (pad > 0)
+        memset(dst + hdrLen + extraLen, 0, pad);
+    _streamLen += padded;
+    pthread_mutex_unlock(&_lock);
 }
 
 - (BOOL)kidoMarkEnqueuedLocked
@@ -843,24 +910,188 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     });
 }
 
-- (BOOL)kidoPeekNextWaitEvent:(id *)outEvent value:(uint64_t *)outValue
+- (int)kidoPrepareNextSubmissionWithWaitEvent:(id *)outWaitEvent
+                                    waitValue:(uint64_t *)outWaitValue
+                                 interSeqOut:(uint64_t *)outInterSeq
+                               interSigsOut:(NSArray **)outInterSigs
+                               interFailOut:(BOOL *)outInterFail
 {
     pthread_mutex_lock(&_lock);
-    while ([_waitEvents count] > 0) {
-        KidoEventOp *op = (KidoEventOp *)[_waitEvents objectAtIndex:0];
-        if ([op->event signaledValue] >= op->value) {
-            [_waitEvents removeObjectAtIndex:0];
+    if (_submitFailed || !_eventSteps || _submittedStepIdx >= [_eventSteps count]) {
+        pthread_mutex_unlock(&_lock);
+        return kKidoSubmitFinal;
+    }
+
+    NSUInteger stepCount = [_eventSteps count];
+    size_t idx = _submittedStepIdx;
+    while (idx < stepCount) {
+        KidoEventOp *op = (KidoEventOp *)[_eventSteps objectAtIndex:idx];
+        if (!op->isWait) {
+            idx++;
             continue;
         }
-        if (outEvent)
-            *outEvent = [op->event retain];
-        if (outValue)
-            *outValue = op->value;
+
+        size_t sliceEnd = op->streamOffset <= _streamLen ? op->streamOffset : _streamLen;
+        BOOL hasPriorWork = (idx > _submittedStepIdx) || (sliceEnd > _submittedStreamOff);
+        if (hasPriorWork) {
+            /* Submit earlier encoders and signals before deferring on this wait. */
+            size_t sliceLen = sliceEnd - _submittedStreamOff;
+            uint8_t *sliceCopy = NULL;
+            if (sliceLen > 0 && _stream) {
+                sliceCopy = (uint8_t *)malloc(sliceLen);
+                if (sliceCopy)
+                    memcpy(sliceCopy, _stream + _submittedStreamOff, sliceLen);
+            }
+            BOOL overflow = _streamOverflow || (sliceLen > 0 && !sliceCopy);
+            NSMutableArray *sigs = nil;
+            if (idx > _submittedStepIdx) {
+                sigs = [[NSMutableArray alloc] initWithCapacity:(idx - _submittedStepIdx)];
+                for (size_t s = _submittedStepIdx; s < idx; s++)
+                    [sigs addObject:[_eventSteps objectAtIndex:s]];
+            }
+            NSArray *syncInList = _syncInBuffers;
+            _syncInBuffers = nil;
+            _submittedStreamOff = sliceEnd;
+            _submittedStepIdx = idx;
+            pthread_mutex_unlock(&_lock);
+
+            NSUInteger syncCount = [syncInList count];
+            for (NSUInteger i = 0; i < syncCount; i++) {
+                KidoMTLBuffer *b = (KidoMTLBuffer *)[syncInList objectAtIndex:i];
+                [b syncFromNoCopy];
+            }
+            [syncInList release];
+
+            NSError *err = nil;
+            uint64_t seq = 0;
+            BOOL ok = YES;
+            if ([_device kidoIsRemoved]) {
+                ok = NO;
+                err = [KidoMakeError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorDeviceRemoved,
+                                     NULL, 0, @"GPU device was removed") retain];
+            } else if (overflow) {
+                ok = NO;
+                err = [KidoMakeError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorOutOfMemory,
+                                     NULL, 0, @"command stream exceeded maximum payload size") retain];
+            } else {
+                char *errBuf = (char *)malloc(kCmdErrorBufCap);
+                struct kmtl_req_hdr req;
+                struct kmtl_resp_hdr resp;
+                memset(&req, 0, sizeof(req));
+                memset(&resp, 0, sizeof(resp));
+                req.opcode = KMTL_OP_COMMIT_COMMAND_BUFFER;
+                req.handle = [_queue kidoHandle];
+                req.arg0   = 0;
+                kern_return_t kr = [_device rpc:&req
+                                          inBuf:sliceCopy
+                                          inLen:(uint32_t)sliceLen
+                                           resp:&resp
+                                         outBuf:errBuf
+                                         outCap:errBuf ? kCmdErrorBufCap : 0];
+                if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
+                    ok = NO;
+                    NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
+                    NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
+                        ? @"GPU device was removed"
+                        : @"GPU command buffer submission failed";
+                    err = [KidoMakeError(MTLCommandBufferErrorDomain, code, errBuf, resp.extra_len,
+                                         fallback) retain];
+                } else {
+                    seq = resp.arg0;
+                }
+                free(errBuf);
+            }
+            free(sliceCopy);
+
+            if (!ok) {
+                pthread_mutex_lock(&_lock);
+                _submitFailed = YES;
+                [_error release];
+                _error = err;
+                _status = MTLCommandBufferStatusError;
+                pthread_mutex_unlock(&_lock);
+            }
+            if (outInterSeq) *outInterSeq = seq;
+            if (outInterSigs) *outInterSigs = sigs;
+            else [sigs release];
+            if (outInterFail) *outInterFail = !ok;
+            return kKidoSubmitIntermediate;
+        }
+
+        if ([op->event signaledValue] >= op->value) {
+            _submittedStepIdx = idx + 1;
+            idx++;
+            continue;
+        }
+        if (outWaitEvent)
+            *outWaitEvent = [op->event retain];
+        if (outWaitValue)
+            *outWaitValue = op->value;
         pthread_mutex_unlock(&_lock);
-        return YES;
+        return kKidoSubmitDeferWait;
     }
+
+    /* No waits remain: move trailing signals to _signalEvents for final completion. */
+    if (_submittedStepIdx < stepCount && _signalEvents) {
+        for (size_t s = _submittedStepIdx; s < stepCount; s++) {
+            KidoEventOp *op = (KidoEventOp *)[_eventSteps objectAtIndex:s];
+            if (!op->isWait)
+                [_signalEvents addObject:op];
+        }
+    }
+    _submittedStepIdx = stepCount;
     pthread_mutex_unlock(&_lock);
-    return NO;
+    return kKidoSubmitFinal;
+}
+
+- (void)kidoCompleteIntermediateSliceSeq:(uint64_t)seq
+                                 signals:(NSArray *)signals
+                            submitFailed:(BOOL)submitFailed
+{
+    if (submitFailed)
+        return;
+    char *errBuf = (char *)malloc(kCmdErrorBufCap);
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_WAIT_QUEUE;
+    req.handle = [_queue kidoHandle];
+    req.arg0   = seq;
+
+    kern_return_t kr = [_device rpc:&req
+                              inBuf:NULL
+                              inLen:0
+                               resp:&resp
+                             outBuf:errBuf
+                             outCap:errBuf ? kCmdErrorBufCap : 0];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
+        NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
+        NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
+            ? @"GPU device was removed"
+            : @"GPU command buffer execution failed";
+        NSError *err = [KidoMakeError(MTLCommandBufferErrorDomain, code, errBuf, resp.extra_len,
+                                      fallback) retain];
+        free(errBuf);
+        pthread_mutex_lock(&_lock);
+        _submitFailed = YES;
+        [_error release];
+        _error = err;
+        _status = MTLCommandBufferStatusError;
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    free(errBuf);
+
+    uint64_t cleanUpTo = (resp.handle > 0 && resp.handle <= seq) ? (resp.handle - 1) : seq;
+    if (cleanUpTo > 0)
+        [_queue kidoAdvanceCompletedSeq:cleanUpTo];
+
+    NSUInteger sigCount = [signals count];
+    for (NSUInteger i = 0; i < sigCount; i++) {
+        KidoEventOp *op = (KidoEventOp *)[signals objectAtIndex:i];
+        op->event.signaledValue = op->value;
+    }
 }
 
 - (BOOL)kidoSubmitOnHostAndCheckNeedsAsyncWait:(uint64_t *)outSeq
@@ -868,39 +1099,48 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     *outSeq = 0;
 
     uint8_t *streamPtr = NULL;
+    size_t streamOff = 0;
     size_t streamLen = 0;
     BOOL overflow = NO;
-    NSArray *waitList = nil;
+    BOOL alreadyFailed = NO;
+    NSArray *stepsList = nil;
     NSArray *syncInList = nil;
 
     pthread_mutex_lock(&_lock);
     streamPtr = _stream;
-    streamLen = _streamLen;
+    streamOff = _submittedStreamOff <= _streamLen ? _submittedStreamOff : _streamLen;
+    streamLen = _streamLen - streamOff;
     overflow = _streamOverflow;
+    alreadyFailed = _submitFailed;
     _stream = NULL;
     _streamLen = 0;
     _streamCap = 0;
-    waitList = _waitEvents;
-    _waitEvents = nil;
+    _submittedStreamOff = 0;
+    stepsList = _eventSteps;
+    _eventSteps = nil;
     syncInList = _syncInBuffers;
     _syncInBuffers = nil;
     pthread_mutex_unlock(&_lock);
 
-    [waitList release];
+    [stepsList release];
 
     /* Upload any fallback (non-in-place) no-copy buffers before GPU execution. */
-    NSUInteger syncCount = [syncInList count];
-    for (NSUInteger i = 0; i < syncCount; i++) {
-        KidoMTLBuffer *b = (KidoMTLBuffer *)[syncInList objectAtIndex:i];
-        [b syncFromNoCopy];
+    if (!alreadyFailed) {
+        NSUInteger syncCount = [syncInList count];
+        for (NSUInteger i = 0; i < syncCount; i++) {
+            KidoMTLBuffer *b = (KidoMTLBuffer *)[syncInList objectAtIndex:i];
+            [b syncFromNoCopy];
+        }
     }
     [syncInList release];
 
     NSError *err = nil;
     uint64_t seq = 0;
-    BOOL ok = YES;
+    BOOL ok = !alreadyFailed;
 
-    if ([_device kidoIsRemoved]) {
+    if (!ok) {
+        /* Error already stored from failed intermediate slice. */
+    } else if ([_device kidoIsRemoved]) {
         ok = NO;
         err = [KidoMakeError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorDeviceRemoved,
                              NULL, 0, @"GPU device was removed") retain];
@@ -919,7 +1159,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         req.arg0   = 0; /* Pipelined async commit */
 
         kern_return_t kr = [_device rpc:&req
-                                  inBuf:streamPtr
+                                  inBuf:(streamLen > 0 ? (streamPtr + streamOff) : NULL)
                                   inLen:(uint32_t)streamLen
                                    resp:&resp
                                  outBuf:errBuf
@@ -950,8 +1190,10 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     _submittedToHost = YES;
     if (!ok) {
         _submitFailed = YES;
-        [_error release];
-        _error = err;
+        if (err) {
+            [_error release];
+            _error = err;
+        }
         _status = MTLCommandBufferStatusError;
         _kernelEndTime = KidoNowSeconds();
         if (_scheduledCount > 0 || _completedCount > 0) {
@@ -1078,15 +1320,27 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     return [self blitCommandEncoder];
 }
 
+- (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor
+{
+    if (![_device kidoSupportsGraphics] || !renderPassDescriptor)
+        return nil;
+    return [[[KidoMTLRenderCommandEncoder alloc] initWithCommandBuffer:self descriptor:renderPassDescriptor] autorelease];
+}
+
 - (void)encodeSignalEvent:(id)event value:(uint64_t)value
 {
     if ([event isKindOfClass:[KidoMTLSharedEvent class]]) {
         KidoEventOp *op = [[KidoEventOp alloc] init];
+        op->isWait = NO;
         op->event = (KidoMTLSharedEvent *)[event retain];
         op->value = value;
         pthread_mutex_lock(&_lock);
-        if (!_committed && _signalEvents)
-            [_signalEvents addObject:op];
+        if (!_committed) {
+            op->streamOffset = _streamLen;
+            if (!_eventSteps)
+                _eventSteps = [[NSMutableArray alloc] init];
+            [_eventSteps addObject:op];
+        }
         pthread_mutex_unlock(&_lock);
         [op release];
     }
@@ -1096,11 +1350,16 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 {
     if ([event isKindOfClass:[KidoMTLSharedEvent class]]) {
         KidoEventOp *op = [[KidoEventOp alloc] init];
+        op->isWait = YES;
         op->event = (KidoMTLSharedEvent *)[event retain];
         op->value = value;
         pthread_mutex_lock(&_lock);
-        if (!_committed && _waitEvents)
-            [_waitEvents addObject:op];
+        if (!_committed) {
+            op->streamOffset = _streamLen;
+            if (!_eventSteps)
+                _eventSteps = [[NSMutableArray alloc] init];
+            [_eventSteps addObject:op];
+        }
         pthread_mutex_unlock(&_lock);
         [op release];
     }
@@ -1268,6 +1527,76 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     cmd.index     = (uint32_t)index;
     cmd.length    = (uint32_t)length;
     [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
+}
+
+- (void)setTexture:(id)texture atIndex:(NSUInteger)index
+{
+    if (_ended || index >= KMTL_MAX_TEXTURE_SLOTS)
+        return;
+    uint64_t h = 0;
+    if (texture) {
+        if (![texture isKindOfClass:[KidoMTLTexture class]])
+            return;
+        [_cmdBuf kidoRetainObject:texture];
+        h = [(KidoMTLTexture *)texture kidoHandle];
+    }
+    struct kmtl_cmd_set_texture cmd;
+    cmd.hdr.op = KMTL_CMD_SET_COMPUTE_TEXTURE;
+    cmd.hdr.flags = 0;
+    cmd.hdr.size = (uint32_t)sizeof(cmd);
+    cmd.index = (uint32_t)index;
+    cmd.reserved = 0;
+    cmd.tex_handle = h;
+    [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
+}
+
+- (void)setTextures:(const id *)textures withRange:(NSRange)range
+{
+    if (_ended || !textures)
+        return;
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setTexture:textures[i] atIndex:(range.location + i)];
+}
+
+- (void)kidoSetComputeSampler:(id)sampler hasLod:(BOOL)hasLod min:(float)lodMin max:(float)lodMax atIndex:(NSUInteger)index
+{
+    if (_ended || index >= KMTL_MAX_SAMPLER_SLOTS)
+        return;
+    uint64_t h = 0;
+    if (sampler) {
+        if (![sampler isKindOfClass:[KidoMTLSamplerState class]])
+            return;
+        [_cmdBuf kidoRetainObject:sampler];
+        h = [(KidoMTLSamplerState *)sampler kidoHandle];
+    }
+    struct kmtl_cmd_set_sampler cmd;
+    cmd.hdr.op = KMTL_CMD_SET_COMPUTE_SAMPLER;
+    cmd.hdr.flags = 0;
+    cmd.hdr.size = (uint32_t)sizeof(cmd);
+    cmd.index = (uint32_t)index;
+    cmd.flags = hasLod ? KMTL_CMD_SAMPLER_FLAG_LOD_CLAMP : 0u;
+    cmd.sampler_handle = h;
+    cmd.lod_min = lodMin;
+    cmd.lod_max = lodMax;
+    [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
+}
+
+- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+{
+    [self kidoSetComputeSampler:sampler hasLod:NO min:0.0f max:0.0f atIndex:index];
+}
+
+- (void)setSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
+{
+    [self kidoSetComputeSampler:sampler hasLod:YES min:lodMinClamp max:lodMaxClamp atIndex:index];
+}
+
+- (void)setSamplerStates:(const id *)samplers withRange:(NSRange)range
+{
+    if (_ended || !samplers)
+        return;
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setSamplerState:samplers[i] atIndex:(range.location + i)];
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
@@ -1475,6 +1804,225 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     cmd.size       = (uint64_t)range.length;
     cmd.value      = value;
     memset(cmd.pad, 0, sizeof(cmd.pad));
+    [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
+}
+
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+               options:(MTLBlitOption)options
+{
+    if (_ended || ![sourceBuffer isKindOfClass:[KidoMTLBuffer class]] ||
+        ![destinationTexture isKindOfClass:[KidoMTLTexture class]])
+        return;
+    KidoMTLBuffer *src = (KidoMTLBuffer *)sourceBuffer;
+    KidoMTLTexture *dst = (KidoMTLTexture *)destinationTexture;
+    [_cmdBuf kidoRetainObject:src];
+    [_cmdBuf kidoRetainObject:dst];
+    if ([src hasNoCopyPointer])
+        [_cmdBuf kidoRecordSyncIn:src];
+
+    struct kmtl_cmd_blit_buf_tex cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.hdr.op = KMTL_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+    cmd.hdr.size = (uint32_t)sizeof(cmd);
+    cmd.buf_handle = [src kidoHandle];
+    cmd.buf_offset = (uint64_t)sourceOffset;
+    cmd.bytes_per_row = (uint64_t)sourceBytesPerRow;
+    cmd.bytes_per_image = (uint64_t)sourceBytesPerImage;
+    cmd.tex_handle = [dst kidoHandle];
+    cmd.slice = (uint32_t)destinationSlice;
+    cmd.level = (uint32_t)destinationLevel;
+    cmd.ox = (uint32_t)destinationOrigin.x;
+    cmd.oy = (uint32_t)destinationOrigin.y;
+    cmd.oz = (uint32_t)destinationOrigin.z;
+    cmd.w = (uint32_t)sourceSize.width;
+    cmd.h = (uint32_t)sourceSize.height;
+    cmd.d = (uint32_t)sourceSize.depth;
+    cmd.options = (uint32_t)options;
+    [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
+}
+
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+{
+    [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset
+       sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
+              sourceSize:sourceSize toTexture:destinationTexture
+        destinationSlice:destinationSlice destinationLevel:destinationLevel
+       destinationOrigin:destinationOrigin options:MTLBlitOptionNone];
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+                options:(MTLBlitOption)options
+{
+    if (_ended || ![sourceTexture isKindOfClass:[KidoMTLTexture class]] ||
+        ![destinationBuffer isKindOfClass:[KidoMTLBuffer class]])
+        return;
+    KidoMTLTexture *src = (KidoMTLTexture *)sourceTexture;
+    KidoMTLBuffer *dst = (KidoMTLBuffer *)destinationBuffer;
+    [_cmdBuf kidoRetainObject:src];
+    [_cmdBuf kidoRetainObject:dst];
+    if ([dst hasNoCopyPointer]) {
+        NSUInteger wbLen = destinationBytesPerImage > 0
+                               ? destinationBytesPerImage * (sourceSize.depth > 0 ? sourceSize.depth : 1)
+                               : destinationBytesPerRow * (sourceSize.height > 0 ? sourceSize.height : 1);
+        if (wbLen == 0)
+            wbLen = [dst length] > destinationOffset ? ([dst length] - destinationOffset) : 0;
+        [_cmdBuf kidoRecordWriteBack:dst offset:destinationOffset length:wbLen];
+    }
+
+    struct kmtl_cmd_blit_buf_tex cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.hdr.op = KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
+    cmd.hdr.size = (uint32_t)sizeof(cmd);
+    cmd.buf_handle = [dst kidoHandle];
+    cmd.buf_offset = (uint64_t)destinationOffset;
+    cmd.bytes_per_row = (uint64_t)destinationBytesPerRow;
+    cmd.bytes_per_image = (uint64_t)destinationBytesPerImage;
+    cmd.tex_handle = [src kidoHandle];
+    cmd.slice = (uint32_t)sourceSlice;
+    cmd.level = (uint32_t)sourceLevel;
+    cmd.ox = (uint32_t)sourceOrigin.x;
+    cmd.oy = (uint32_t)sourceOrigin.y;
+    cmd.oz = (uint32_t)sourceOrigin.z;
+    cmd.w = (uint32_t)sourceSize.width;
+    cmd.h = (uint32_t)sourceSize.height;
+    cmd.d = (uint32_t)sourceSize.depth;
+    cmd.options = (uint32_t)options;
+    [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+{
+    [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+             sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer
+        destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+ destinationBytesPerImage:destinationBytesPerImage options:MTLBlitOptionNone];
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin
+{
+    if (_ended || ![sourceTexture isKindOfClass:[KidoMTLTexture class]] ||
+        ![destinationTexture isKindOfClass:[KidoMTLTexture class]])
+        return;
+    KidoMTLTexture *src = (KidoMTLTexture *)sourceTexture;
+    KidoMTLTexture *dst = (KidoMTLTexture *)destinationTexture;
+    [_cmdBuf kidoRetainObject:src];
+    [_cmdBuf kidoRetainObject:dst];
+
+    struct kmtl_cmd_blit_tex_tex cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.hdr.op = KMTL_CMD_BLIT_COPY_TEXTURE_TO_TEXTURE;
+    cmd.hdr.size = (uint32_t)sizeof(cmd);
+    cmd.src_handle = [src kidoHandle];
+    cmd.dst_handle = [dst kidoHandle];
+    cmd.src_slice = (uint32_t)sourceSlice;
+    cmd.src_level = (uint32_t)sourceLevel;
+    cmd.src_x = (uint32_t)sourceOrigin.x;
+    cmd.src_y = (uint32_t)sourceOrigin.y;
+    cmd.src_z = (uint32_t)sourceOrigin.z;
+    cmd.w = (uint32_t)sourceSize.width;
+    cmd.h = (uint32_t)sourceSize.height;
+    cmd.d = (uint32_t)sourceSize.depth;
+    cmd.dst_slice = (uint32_t)destinationSlice;
+    cmd.dst_level = (uint32_t)destinationLevel;
+    cmd.dst_x = (uint32_t)destinationOrigin.x;
+    cmd.dst_y = (uint32_t)destinationOrigin.y;
+    cmd.dst_z = (uint32_t)destinationOrigin.z;
+    [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+              toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+             sliceCount:(NSUInteger)sliceCount
+             levelCount:(NSUInteger)levelCount
+{
+    if (_ended || ![sourceTexture isKindOfClass:[KidoMTLTexture class]] ||
+        ![destinationTexture isKindOfClass:[KidoMTLTexture class]])
+        return;
+    KidoMTLTexture *src = (KidoMTLTexture *)sourceTexture;
+    MTLOrigin zero = { 0, 0, 0 };
+    for (NSUInteger l = 0; l < levelCount; l++) {
+        NSUInteger lvl = sourceLevel + l;
+        NSUInteger w = [src width] >> lvl;
+        NSUInteger h = [src height] >> lvl;
+        NSUInteger d = [src depth] >> lvl;
+        MTLSize sz = { w > 0 ? w : 1, h > 0 ? h : 1, d > 0 ? d : 1 };
+        for (NSUInteger s = 0; s < sliceCount; s++) {
+            [self copyFromTexture:sourceTexture sourceSlice:(sourceSlice + s) sourceLevel:lvl
+                     sourceOrigin:zero sourceSize:sz
+                        toTexture:destinationTexture destinationSlice:(destinationSlice + s)
+                 destinationLevel:(destinationLevel + l) destinationOrigin:zero];
+        }
+    }
+}
+
+- (void)copyFromTexture:(id)sourceTexture toTexture:(id)destinationTexture
+{
+    if (![sourceTexture isKindOfClass:[KidoMTLTexture class]])
+        return;
+    KidoMTLTexture *src = (KidoMTLTexture *)sourceTexture;
+    NSUInteger slices = [src arrayLength];
+    if ([src textureType] == MTLTextureTypeCube || [src textureType] == MTLTextureTypeCubeArray)
+        slices *= 6;
+    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0
+                toTexture:destinationTexture destinationSlice:0 destinationLevel:0
+               sliceCount:slices levelCount:[src mipmapLevelCount]];
+}
+
+- (void)generateMipmapsForTexture:(id)texture
+{
+    if (_ended || ![texture isKindOfClass:[KidoMTLTexture class]])
+        return;
+    KidoMTLTexture *tex = (KidoMTLTexture *)texture;
+    [_cmdBuf kidoRetainObject:tex];
+    struct kmtl_cmd_blit_gen_mipmaps cmd;
+    cmd.hdr.op = KMTL_CMD_BLIT_GENERATE_MIPMAPS;
+    cmd.hdr.flags = 0;
+    cmd.hdr.size = (uint32_t)sizeof(cmd);
+    cmd.tex_handle = [tex kidoHandle];
     [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
 }
 

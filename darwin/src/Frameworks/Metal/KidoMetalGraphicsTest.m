@@ -1,0 +1,661 @@
+/*
+ * Copyright (c) 2026 The kido authors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Host-runnable MRC unit tests for KidoMetal Stage G1 graphics:
+ * descriptors, per-device KMTL_FEAT_GRAPHICS gating, dirty-state deduplication,
+ * render/blit/compute command stream packing, chunked getBytes, and same-CB
+ * MTLSharedEvent signal-then-wait without deadlock.
+ */
+#import "KidoMetalInternal.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+
+@interface KidoMTLDevice (GfxTestMethods)
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
+- (id)newCommandQueue;
+- (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
+- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor;
+- (id)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor;
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
+- (id)newSharedEvent;
+@end
+
+@interface KidoMTLLibrary (GfxTestMethods)
+- (id)newFunctionWithName:(NSString *)name;
+@end
+
+@interface KidoMTLFunction (GfxTestMethods)
+- (MTLFunctionType)functionType;
+@end
+
+@interface KidoMTLTexture (GfxTestMethods)
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow;
+- (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level;
+- (id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat;
+@end
+
+@interface KidoMTLCommandQueue (GfxTestMethods)
+- (id)commandBuffer;
+@end
+
+@interface KidoMTLCommandBuffer (GfxTestMethods)
+- (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc;
+- (id)computeCommandEncoder;
+- (id)blitCommandEncoder;
+- (void)encodeSignalEvent:(id)event value:(uint64_t)value;
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value;
+- (void)commit;
+- (void)waitUntilCompleted;
+- (MTLCommandBufferStatus)status;
+@end
+
+@interface KidoMTLRenderCommandEncoder (GfxTestMethods)
+- (void)setRenderPipelineState:(id)pso;
+- (void)setDepthStencilState:(id)ds;
+- (void)setViewport:(MTLViewport)vp;
+- (void)setScissorRect:(MTLScissorRect)r;
+- (void)setCullMode:(MTLCullMode)m;
+- (void)setFrontFacingWinding:(MTLWinding)w;
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m;
+- (void)setDepthClipMode:(MTLDepthClipMode)m;
+- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c;
+- (void)setStencilReferenceValue:(uint32_t)v;
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a;
+- (void)setVertexBuffer:(id)b offset:(NSUInteger)off atIndex:(NSUInteger)idx;
+- (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx;
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)idx;
+- (void)setVertexTexture:(id)t atIndex:(NSUInteger)idx;
+- (void)setVertexSamplerState:(id)s atIndex:(NSUInteger)idx;
+- (void)setFragmentBuffer:(id)b offset:(NSUInteger)off atIndex:(NSUInteger)idx;
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)idx;
+- (void)setFragmentTexture:(id)t atIndex:(NSUInteger)idx;
+- (void)setFragmentSamplerState:(id)s atIndex:(NSUInteger)idx;
+- (void)drawPrimitives:(MTLPrimitiveType)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc;
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)pt indexCount:(NSUInteger)ic indexType:(MTLIndexType)it indexBuffer:(id)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)inst baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi;
+- (void)drawPrimitives:(MTLPrimitiveType)pt indirectBuffer:(id)ib indirectBufferOffset:(NSUInteger)off;
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)pt indexType:(MTLIndexType)it indexBuffer:(id)idxb indexBufferOffset:(NSUInteger)idxOff indirectBuffer:(id)indb indirectBufferOffset:(NSUInteger)indOff;
+- (void)endEncoding;
+@end
+
+@interface KidoMTLComputeCommandEncoder (GfxTestMethods)
+- (void)setTexture:(id)t atIndex:(NSUInteger)idx;
+- (void)setSamplerState:(id)s atIndex:(NSUInteger)idx;
+- (void)endEncoding;
+@end
+
+@interface KidoMTLBlitCommandEncoder (GfxTestMethods)
+- (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)off sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(NSUInteger)sl destinationLevel:(NSUInteger)lv destinationOrigin:(MTLOrigin)org;
+- (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)sl sourceLevel:(NSUInteger)lv sourceOrigin:(MTLOrigin)org sourceSize:(MTLSize)sz toBuffer:(id)dst destinationOffset:(NSUInteger)off destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi;
+- (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)sl sourceLevel:(NSUInteger)lv sourceOrigin:(MTLOrigin)org sourceSize:(MTLSize)sz toTexture:(id)dst destinationSlice:(NSUInteger)dsl destinationLevel:(NSUInteger)dlv destinationOrigin:(MTLOrigin)dorg;
+- (void)generateMipmapsForTexture:(id)t;
+- (void)endEncoding;
+@end
+
+typedef struct {
+    pthread_mutex_t lock;
+    struct kmtl_device_slot_info slots[4];
+    uint32_t slotCount;
+    uint64_t nextHandle;
+    uint64_t nextSeq;
+    uint32_t gfxRpcCount;
+    uint32_t getBytesCalls;
+    uint32_t commitCount;
+    uint8_t *lastStream;
+    size_t lastStreamLen;
+    uint8_t fakeShmPage[16384];
+} GfxMock;
+
+static GfxMock gMock;
+
+static io_connect_t mockOpenControl(void *ctx) { (void)ctx; return (io_connect_t)0x100u; }
+static io_connect_t mockOpenSlot(void *ctx, uint32_t slotId, uint32_t expectedGen,
+                                 uint32_t *outSlotId, uint32_t *outGen)
+{
+    (void)expectedGen;
+    GfxMock *m = (GfxMock *)ctx;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0; i < m->slotCount; i++) {
+        if (m->slots[i].slot_id == slotId) {
+            if (outSlotId) *outSlotId = slotId;
+            if (outGen) *outGen = m->slots[i].generation;
+            pthread_mutex_unlock(&m->lock);
+            return (io_connect_t)(0x200u + slotId);
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return MACH_PORT_NULL;
+}
+static void mockCloseConnect(void *ctx, io_connect_t conn) { (void)ctx; (void)conn; }
+static BOOL mockMapBuffer(void *ctx, io_connect_t conn, uint64_t handle,
+                          mach_vm_address_t *outAddr, mach_vm_size_t *outSize)
+{
+    GfxMock *m = (GfxMock *)ctx;
+    (void)conn; (void)handle;
+    *outAddr = (mach_vm_address_t)(uintptr_t)m->fakeShmPage;
+    *outSize = sizeof(m->fakeShmPage);
+    return YES;
+}
+static void mockUnmapBuffer(void *ctx, io_connect_t conn, uint64_t handle) { (void)ctx; (void)conn; (void)handle; }
+static kern_return_t mockWaitTopology(void *ctx, io_connect_t conn, uint64_t lastEpoch, uint32_t timeoutMs,
+                                      uint64_t *outEpoch, uint32_t *outActive)
+{
+    (void)ctx; (void)conn; (void)timeoutMs;
+    if (outEpoch) *outEpoch = lastEpoch;
+    if (outActive) *outActive = 2;
+    return kIOReturnTimeout;
+}
+
+static kern_return_t
+mockRPC(void *ctx, io_connect_t conn, const struct kmtl_uc_call *call, struct kmtl_resp_hdr *resp)
+{
+    GfxMock *m = (GfxMock *)ctx;
+    (void)conn;
+    memset(resp, 0, sizeof(*resp));
+    pthread_mutex_lock(&m->lock);
+    switch (call->req.opcode) {
+    case KMTL_OP_LIST_DEVICES: {
+        uint8_t *out = (uint8_t *)(uintptr_t)call->out_ptr;
+        struct kmtl_list_devices_hdr hdr = { 1, m->slotCount, m->slotCount };
+        memcpy(out, &hdr, sizeof(hdr));
+        memcpy(out + sizeof(hdr), m->slots, m->slotCount * sizeof(struct kmtl_device_slot_info));
+        resp->status = KMTL_OK;
+        resp->extra_len = (uint32_t)(sizeof(hdr) + m->slotCount * sizeof(struct kmtl_device_slot_info));
+        resp->arg0 = 1;
+        resp->arg1 = m->slotCount;
+        break;
+    }
+    case KMTL_OP_CREATE_BUFFER: {
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        resp->arg0 = 0;
+        resp->arg1 = (call->req.arg0 + 16383ULL) & ~16383ULL;
+        break;
+    }
+    case KMTL_OP_CREATE_LIBRARY_SOURCE:
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        break;
+    case KMTL_OP_CREATE_FUNCTION: {
+        const uint8_t *in = (const uint8_t *)(uintptr_t)call->in_ptr;
+        struct kmtl_function_req fr;
+        memcpy(&fr, in, sizeof(fr));
+        const char *nm = (const char *)(in + sizeof(fr));
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        if (fr.name_len >= 4 && memcmp(nm, "vert", 4) == 0)
+            resp->arg0 = MTLFunctionTypeVertex;
+        else if (fr.name_len >= 4 && memcmp(nm, "frag", 4) == 0)
+            resp->arg0 = MTLFunctionTypeFragment;
+        else
+            resp->arg0 = MTLFunctionTypeKernel;
+        break;
+    }
+    case KMTL_OP_CREATE_QUEUE:
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        break;
+    case KMTL_OP_CREATE_TEXTURE: {
+        m->gfxRpcCount++;
+        const struct kmtl_texture_desc *td = (const struct kmtl_texture_desc *)(uintptr_t)call->in_ptr;
+        assert(call->in_len == sizeof(struct kmtl_texture_desc));
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        resp->arg0 = (td->storage_mode == KMTL_STORAGE_MODE_MEMORYLESS) ? 0ULL : 4096ULL;
+        resp->arg1 = ((uint64_t)(td->mipmap_level_count ?: 1) & 0xFFFFFFFFULL) |
+                     (((uint64_t)(td->sample_count ?: 1) & 0xFFFFFFFFULL) << 32);
+        break;
+    }
+    case KMTL_OP_CREATE_SAMPLER:
+        m->gfxRpcCount++;
+        assert(call->in_len == sizeof(struct kmtl_sampler_desc));
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        break;
+    case KMTL_OP_CREATE_DEPTH_STENCIL:
+        m->gfxRpcCount++;
+        assert(call->in_len == sizeof(struct kmtl_depth_stencil_desc));
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        break;
+    case KMTL_OP_CREATE_RENDER_PIPELINE: {
+        m->gfxRpcCount++;
+        const struct kmtl_render_pipeline_desc *rpd = (const struct kmtl_render_pipeline_desc *)(uintptr_t)call->in_ptr;
+        assert(call->in_len >= sizeof(struct kmtl_render_pipeline_desc));
+        assert(rpd->vertex_fn_handle != 0);
+        assert(rpd->num_vertex_attrs == 2);
+        assert(rpd->num_vertex_layouts == 1);
+        assert(rpd->color_attachments[0].pixel_format == MTLPixelFormatRGBA8Unorm);
+        assert(rpd->color_attachments[0].blending_enabled == 1);
+        assert(rpd->depth_pixel_format == MTLPixelFormatDepth32Float);
+        assert(rpd->raster_sample_count == 4);
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        break;
+    }
+    case KMTL_OP_TEXTURE_REPLACE_REGION:
+        m->gfxRpcCount++;
+        assert(call->in_len > sizeof(struct kmtl_tex_region_req));
+        resp->status = KMTL_OK;
+        break;
+    case KMTL_OP_TEXTURE_GET_BYTES: {
+        m->gfxRpcCount++;
+        m->getBytesCalls++;
+        const struct kmtl_tex_region_req *rr = (const struct kmtl_tex_region_req *)(uintptr_t)call->in_ptr;
+        assert(call->in_len == sizeof(struct kmtl_tex_region_req));
+        assert(rr->data_len <= KMTL_MAX_OUT_PAYLOAD);
+        assert(rr->data_len <= call->out_cap);
+        uint8_t *out = (uint8_t *)(uintptr_t)call->out_ptr;
+        memset(out, (int)(rr->y & 0xFFu), (size_t)rr->data_len);
+        resp->status = KMTL_OK;
+        resp->extra_len = (uint32_t)rr->data_len;
+        break;
+    }
+    case KMTL_OP_COMMIT_COMMAND_BUFFER: {
+        m->commitCount++;
+        free(m->lastStream);
+        m->lastStream = NULL;
+        m->lastStreamLen = call->in_len;
+        if (call->in_len > 0) {
+            m->lastStream = (uint8_t *)malloc(call->in_len);
+            memcpy(m->lastStream, (const void *)(uintptr_t)call->in_ptr, call->in_len);
+        }
+        resp->status = KMTL_OK;
+        resp->arg0 = ++m->nextSeq;
+        break;
+    }
+    case KMTL_OP_WAIT_QUEUE:
+        resp->status = KMTL_OK;
+        resp->handle = 0;
+        break;
+    case KMTL_OP_DESTROY_BUFFER:
+    case KMTL_OP_DESTROY_LIBRARY:
+    case KMTL_OP_DESTROY_FUNCTION:
+    case KMTL_OP_DESTROY_QUEUE:
+    case KMTL_OP_DESTROY_TEXTURE:
+    case KMTL_OP_DESTROY_SAMPLER:
+    case KMTL_OP_DESTROY_DEPTH_STENCIL:
+    case KMTL_OP_DESTROY_RENDER_PIPELINE:
+        resp->status = KMTL_OK;
+        break;
+    default:
+        resp->status = KMTL_ERR_UNSUPP;
+        break;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return KERN_SUCCESS;
+}
+
+static struct kmtl_device_slot_info
+makeSlot(uint32_t slotId, const char *name, uint32_t featFlags)
+{
+    struct kmtl_device_slot_info s;
+    memset(&s, 0, sizeof(s));
+    s.slot_id = slotId;
+    s.generation = 1;
+    s.state = KMTL_SLOT_STATE_ONLINE;
+    s.bar4_size = 512ULL << 20;
+    s.private_vram_bytes = 16ULL << 30;
+    strlcpy(s.info.name, name, sizeof(s.info.name));
+    s.info.registry_id = 0x106B0000ULL + slotId;
+    s.info.max_buffer_length = 4ULL << 30;
+    s.info.recommended_max_working_set_size = 16ULL << 30;
+    s.info.shm_aperture_bytes = s.bar4_size;
+    s.info.gpu_family_mask = KMTL_FAM_APPLE9 | KMTL_FAM_COMMON3 | KMTL_FAM_METAL3;
+    s.info.max_threads_per_threadgroup[0] = 1024;
+    s.info.max_threads_per_threadgroup[1] = 1024;
+    s.info.max_threads_per_threadgroup[2] = 64;
+    s.info.max_threadgroup_memory_length = 32768;
+    s.info.host_page_size = 16384;
+    s.info.flags = featFlags;
+    return s;
+}
+
+static uint32_t
+countCmdOp(const uint8_t *buf, size_t len, uint16_t targetOp)
+{
+    uint32_t n = 0;
+    size_t pos = 0;
+    while (pos + sizeof(struct kmtl_cmd_hdr) <= len) {
+        struct kmtl_cmd_hdr h;
+        memcpy(&h, buf + pos, sizeof(h));
+        assert(h.size >= sizeof(h) && (h.size & 7u) == 0 && pos + h.size <= len);
+        if (h.op == targetOp)
+            n++;
+        pos += h.size;
+    }
+    assert(pos == len);
+    return n;
+}
+
+typedef struct {
+    KidoMTLSharedEvent *event;
+    BOOL sawOne;
+} WaiterThreadCtx;
+
+static void *
+sharedEventHelperThread(void *arg)
+{
+    WaiterThreadCtx *ctx = (WaiterThreadCtx *)arg;
+    BOOL ok = [ctx->event waitUntilSignaledValue:1 timeoutMS:3000];
+    ctx->sawOne = ok;
+    if (ok)
+        ctx->event.signaledValue = 2;
+    return NULL;
+}
+
+int
+main(void)
+{
+    @autoreleasepool {
+        memset(&gMock, 0, sizeof(gMock));
+        pthread_mutex_init(&gMock.lock, NULL);
+
+        gMock.slots[0] = makeSlot(0, "Apple M5 Max (Graphics)", KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE | KMTL_FEAT_GRAPHICS);
+        gMock.slots[1] = makeSlot(1, "H200 Compute-Only", KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE);
+        gMock.slotCount = 2;
+
+        KidoMetalTransportOps ops = {
+            .openControl = mockOpenControl,
+            .openSlot = mockOpenSlot,
+            .closeConnect = mockCloseConnect,
+            .rpc = mockRPC,
+            .mapBuffer = mockMapBuffer,
+            .unmapBuffer = mockUnmapBuffer,
+            .waitTopology = mockWaitTopology,
+            .ctx = &gMock,
+        };
+        KidoMetalSetTransportOpsForTesting(&ops);
+        KidoMetalResetRegistryForTesting();
+
+        NSArray *devs = MTLCopyAllDevices();
+        assert([devs count] == 2);
+        KidoMTLDevice *gfxDev = (KidoMTLDevice *)[devs objectAtIndex:0];
+        KidoMTLDevice *computeDev = (KidoMTLDevice *)[devs objectAtIndex:1];
+        assert([gfxDev kidoSupportsGraphics] == YES);
+        assert([computeDev kidoSupportsGraphics] == NO);
+
+        /* 1. Compute-only device cleanly rejects all graphics APIs with 0 graphics RPCs. */
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:YES];
+        assert(td.mipmapLevelCount == 7);
+        td.storageMode = MTLStorageModePrivate;
+        assert((td.resourceOptions & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate);
+
+        uint32_t rpcBefore = gMock.gfxRpcCount;
+        assert([computeDev newTextureWithDescriptor:td] == nil);
+        MTLSamplerDescriptor *sd = [[[MTLSamplerDescriptor alloc] init] autorelease];
+        assert([computeDev newSamplerStateWithDescriptor:sd] == nil);
+        MTLDepthStencilDescriptor *dsd = [[[MTLDepthStencilDescriptor alloc] init] autorelease];
+        assert([computeDev newDepthStencilStateWithDescriptor:dsd] == nil);
+
+        MTLRenderPipelineDescriptor *rpd = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+        NSError *err = nil;
+        assert([computeDev newRenderPipelineStateWithDescriptor:rpd error:&err] == nil);
+        assert(err != nil && [[err domain] isEqualToString:MTLLibraryErrorDomain]);
+        assert([err code] == MTLLibraryErrorUnsupported);
+
+        KidoMTLCommandQueue *cq = (KidoMTLCommandQueue *)[computeDev newCommandQueue];
+        KidoMTLCommandBuffer *ccb = (KidoMTLCommandBuffer *)[cq commandBuffer];
+        MTLRenderPassDescriptor *passDesc = [MTLRenderPassDescriptor renderPassDescriptor];
+        assert([ccb renderCommandEncoderWithDescriptor:passDesc] == nil);
+        assert(gMock.gfxRpcCount == rpcBefore);
+        [cq release];
+
+        /* 2. Graphics-capable device creates all resources and checks functionType. */
+        id lib = [gfxDev newLibraryWithSource:@"vertex void vert() {} fragment void frag() {}" options:nil error:&err];
+        assert(lib != nil);
+        KidoMTLFunction *vfn = (KidoMTLFunction *)[lib newFunctionWithName:@"vert_main"];
+        KidoMTLFunction *ffn = (KidoMTLFunction *)[lib newFunctionWithName:@"frag_main"];
+        assert([vfn functionType] == MTLFunctionTypeVertex);
+        assert([ffn functionType] == MTLFunctionTypeFragment);
+
+        MTLTextureDescriptor *msaaDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:128 mipmapped:NO];
+        msaaDesc.textureType = MTLTextureType2DMultisample;
+        msaaDesc.sampleCount = 4;
+        msaaDesc.storageMode = MTLStorageModePrivate;
+        msaaDesc.usage = MTLTextureUsageRenderTarget;
+        KidoMTLTexture *msaaTex = (KidoMTLTexture *)[gfxDev newTextureWithDescriptor:msaaDesc];
+        assert(msaaTex != nil && [msaaTex sampleCount] == 4);
+
+        MTLTextureDescriptor *resDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:128 mipmapped:NO];
+        resDesc.storageMode = MTLStorageModeShared;
+        resDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        KidoMTLTexture *resTex = (KidoMTLTexture *)[gfxDev newTextureWithDescriptor:resDesc];
+        assert(resTex != nil);
+
+        MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:128 height:128 mipmapped:NO];
+        depthDesc.textureType = MTLTextureType2DMultisample;
+        depthDesc.sampleCount = 4;
+        depthDesc.storageMode = MTLStorageModeMemoryless;
+        depthDesc.usage = MTLTextureUsageRenderTarget;
+        KidoMTLTexture *depthTex = (KidoMTLTexture *)[gfxDev newTextureWithDescriptor:depthDesc];
+        assert(depthTex != nil && [depthTex storageMode] == MTLStorageModeMemoryless);
+
+        KidoMTLTexture *viewTex = (KidoMTLTexture *)[resTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+        assert(viewTex != nil && [viewTex pixelFormat] == MTLPixelFormatRGBA8Unorm_sRGB);
+
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.mipFilter = MTLSamplerMipFilterLinear;
+        KidoMTLSamplerState *samp = (KidoMTLSamplerState *)[gfxDev newSamplerStateWithDescriptor:sd];
+        assert(samp != nil);
+
+        dsd.depthCompareFunction = MTLCompareFunctionLess;
+        dsd.depthWriteEnabled = YES;
+        KidoMTLDepthStencilState *dsState = (KidoMTLDepthStencilState *)[gfxDev newDepthStencilStateWithDescriptor:dsd];
+        assert(dsState != nil);
+
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        vd.attributes[0].format = MTLVertexFormatFloat3;
+        vd.attributes[0].offset = 0;
+        vd.attributes[0].bufferIndex = 0;
+        vd.attributes[1].format = MTLVertexFormatFloat2;
+        vd.attributes[1].offset = 12;
+        vd.attributes[1].bufferIndex = 0;
+        vd.layouts[0].stride = 20;
+        vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        vd.layouts[0].stepRate = 1;
+
+        rpd.vertexFunction = vfn;
+        rpd.fragmentFunction = ffn;
+        rpd.vertexDescriptor = vd;
+        rpd.rasterSampleCount = 4;
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        rpd.colorAttachments[0].blendingEnabled = YES;
+        rpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        rpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        KidoMTLRenderPipelineState *pso = (KidoMTLRenderPipelineState *)[gfxDev newRenderPipelineStateWithDescriptor:rpd error:&err];
+        assert(pso != nil && err == nil);
+
+        /* 3. Dirty-state deduplication + command stream packing verification. */
+        KidoMTLBuffer *vbuf = (KidoMTLBuffer *)[gfxDev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        KidoMTLBuffer *ibuf = (KidoMTLBuffer *)[gfxDev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        KidoMTLBuffer *indBuf = (KidoMTLBuffer *)[gfxDev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        KidoMTLCommandQueue *gq = (KidoMTLCommandQueue *)[gfxDev newCommandQueue];
+        KidoMTLCommandBuffer *cb = (KidoMTLCommandBuffer *)[gq commandBuffer];
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = msaaTex;
+        rp.colorAttachments[0].resolveTexture = resTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+        rp.depthAttachment.texture = depthTex;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.clearDepth = 1.0;
+
+        KidoMTLRenderCommandEncoder *renc = (KidoMTLRenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:rp];
+        assert(renc != nil);
+
+        MTLViewport vp = { 0, 0, 128, 128, 0.0, 1.0 };
+        MTLScissorRect sc = { 0, 0, 128, 128 };
+        for (int i = 0; i < 10; i++) {
+            /* Repeat identical state 10 times; dirty-state tracking must emit each ONLY ONCE. */
+            [renc setRenderPipelineState:pso];
+            [renc setDepthStencilState:dsState];
+            [renc setViewport:vp];
+            [renc setScissorRect:sc];
+            [renc setCullMode:MTLCullModeBack];
+            [renc setFrontFacingWinding:MTLWindingCounterClockwise];
+            [renc setTriangleFillMode:MTLTriangleFillModeFill];
+            [renc setDepthClipMode:MTLDepthClipModeClip];
+            [renc setDepthBias:0.5f slopeScale:1.0f clamp:0.0f];
+            [renc setStencilReferenceValue:7];
+            [renc setBlendColorRed:1.0f green:0.5f blue:0.25f alpha:1.0f];
+            [renc setVertexBuffer:vbuf offset:0 atIndex:0];
+            [renc setFragmentTexture:resTex atIndex:0];
+            [renc setFragmentSamplerState:samp atIndex:0];
+        }
+        /* Changing only the offset of an already-bound buffer must emit SET_VERTEX_BUFFER_OFFSET. */
+        [renc setVertexBuffer:vbuf offset:64 atIndex:0];
+        [renc setVertexBufferOffset:64 atIndex:0]; /* Duplicate offset elided. */
+        float uData[4] = { 1, 2, 3, 4 };
+        [renc setVertexBytes:uData length:sizeof(uData) atIndex:1];
+        [renc setFragmentBytes:uData length:sizeof(uData) atIndex:0];
+        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [renc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                        indexBuffer:ibuf indexBufferOffset:0 instanceCount:2 baseVertex:0 baseInstance:0];
+        [renc drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:indBuf indirectBufferOffset:0];
+        [renc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16
+                        indexBuffer:ibuf indexBufferOffset:0 indirectBuffer:indBuf indirectBufferOffset:16];
+        [renc endEncoding];
+
+        /* Add compute texture/sampler + blit texture ops in the SAME command buffer. */
+        KidoMTLComputeCommandEncoder *cenc = (KidoMTLComputeCommandEncoder *)[cb computeCommandEncoder];
+        [cenc setTexture:resTex atIndex:0];
+        [cenc setSamplerState:samp atIndex:0];
+        [cenc endEncoding];
+
+        KidoMTLBlitCommandEncoder *benc = (KidoMTLBlitCommandEncoder *)[cb blitCommandEncoder];
+        [benc copyFromBuffer:vbuf sourceOffset:0 sourceBytesPerRow:512 sourceBytesPerImage:0
+                  sourceSize:MTLSizeMake(128, 128, 1) toTexture:resTex destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [benc copyFromTexture:resTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(128, 128, 1) toBuffer:ibuf destinationOffset:0
+       destinationBytesPerRow:512 destinationBytesPerImage:0];
+        [benc copyFromTexture:resTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(64, 64, 1) toTexture:viewTex destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [benc generateMipmapsForTexture:resTex];
+        [benc endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert([cb status] == MTLCommandBufferStatusCompleted);
+
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_BEGIN_RENDER_PASS) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_RENDER_PIPELINE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_DEPTH_STENCIL_STATE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_VIEWPORT) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_SCISSOR_RECT) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_CULL_MODE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_FRONT_FACING_WINDING) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_TRIANGLE_FILL_MODE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_DEPTH_CLIP_MODE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_DEPTH_BIAS) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_STENCIL_REF) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_BLEND_COLOR) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_VERTEX_BUFFER) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_VERTEX_BUFFER_OFFSET) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_VERTEX_BYTES) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_FRAGMENT_BYTES) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_FRAGMENT_TEXTURE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_FRAGMENT_SAMPLER) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_DRAW_PRIMITIVES) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_DRAW_INDEXED_PRIMITIVES) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_DRAW_PRIMITIVES_INDIRECT) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_COMPUTE_TEXTURE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_SET_COMPUTE_SAMPLER) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_BLIT_COPY_BUFFER_TO_TEXTURE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_BLIT_COPY_TEXTURE_TO_BUFFER) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_BLIT_COPY_TEXTURE_TO_TEXTURE) == 1);
+        assert(countCmdOp(gMock.lastStream, gMock.lastStreamLen, KMTL_CMD_BLIT_GENERATE_MIPMAPS) == 1);
+
+        /* 4. Chunked getBytes for > 8 MiB 4K texture automatically splits into <= 8 MiB strips. */
+        MTLTextureDescriptor *bigDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:2048 height:1536 mipmapped:NO];
+        bigDesc.storageMode = MTLStorageModeShared;
+        KidoMTLTexture *bigTex = (KidoMTLTexture *)[gfxDev newTextureWithDescriptor:bigDesc];
+        assert(bigTex != nil);
+        size_t bigBytes = 2048u * 1536u * 4u; /* 12 MiB > 8 MiB KMTL_MAX_OUT_PAYLOAD */
+        uint8_t *readBuf = (uint8_t *)calloc(1, bigBytes);
+        assert(readBuf != NULL);
+        gMock.getBytesCalls = 0;
+        [bigTex getBytes:readBuf bytesPerRow:(2048 * 4) fromRegion:MTLRegionMake2D(0, 0, 2048, 1536) mipmapLevel:0];
+        assert(gMock.getBytesCalls == 2);
+        assert(readBuf[0] == 0);
+        assert(readBuf[(1024u * 2048u * 4u)] == (uint8_t)(1024u & 0xFFu));
+        free(readBuf);
+        [bigTex release];
+
+        /* 5. Same-CommandBuffer MTLSharedEvent signal-then-wait must NOT deadlock! */
+        KidoMTLSharedEvent *ev1 = (KidoMTLSharedEvent *)[gfxDev newSharedEvent];
+        KidoMTLCommandBuffer *evCb1 = (KidoMTLCommandBuffer *)[gq commandBuffer];
+        [evCb1 encodeSignalEvent:ev1 value:1];
+        [evCb1 encodeWaitForEvent:ev1 value:1];
+        [evCb1 commit];
+        [evCb1 waitUntilCompleted];
+        assert([evCb1 status] == MTLCommandBufferStatusCompleted);
+        assert(ev1.signaledValue == 1);
+        [ev1 release];
+
+        KidoMTLSharedEvent *ev2 = (KidoMTLSharedEvent *)[gfxDev newSharedEvent];
+        WaiterThreadCtx wctx = { .event = ev2, .sawOne = NO };
+        pthread_t th;
+        assert(pthread_create(&th, NULL, sharedEventHelperThread, &wctx) == 0);
+
+        uint32_t commitsBefore = gMock.commitCount;
+        KidoMTLCommandBuffer *evCb2 = (KidoMTLCommandBuffer *)[gq commandBuffer];
+        KidoMTLRenderCommandEncoder *ePre = (KidoMTLRenderCommandEncoder *)[evCb2 renderCommandEncoderWithDescriptor:rp];
+        [ePre setRenderPipelineState:pso];
+        [ePre drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [ePre endEncoding];
+        [evCb2 encodeSignalEvent:ev2 value:1];
+        [evCb2 encodeWaitForEvent:ev2 value:2];
+        KidoMTLRenderCommandEncoder *ePost = (KidoMTLRenderCommandEncoder *)[evCb2 renderCommandEncoderWithDescriptor:rp];
+        [ePost setRenderPipelineState:pso];
+        [ePost drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [ePost endEncoding];
+        [evCb2 encodeSignalEvent:ev2 value:3];
+        [evCb2 commit];
+        [evCb2 waitUntilCompleted];
+        pthread_join(th, NULL);
+
+        assert(wctx.sawOne == YES);
+        assert([evCb2 status] == MTLCommandBufferStatusCompleted);
+        assert(ev2.signaledValue == 3);
+        assert(gMock.commitCount == commitsBefore + 2); /* Pre-wait slice + post-wait slice. */
+        [ev2 release];
+
+        [gq release];
+        [indBuf release];
+        [ibuf release];
+        [vbuf release];
+        [pso release];
+        [dsState release];
+        [samp release];
+        [viewTex release];
+        [depthTex release];
+        [resTex release];
+        [msaaTex release];
+        [ffn release];
+        [vfn release];
+        [lib release];
+        [devs release];
+
+        free(gMock.lastStream);
+        gMock.lastStream = NULL;
+        KidoMetalResetRegistryForTesting();
+        KidoMetalSetTransportOpsForTesting(NULL);
+        pthread_mutex_destroy(&gMock.lock);
+    }
+    printf("KidoMetalGraphicsTest: ok\n");
+    return 0;
+}

@@ -13,6 +13,7 @@ OSDefineMetaClassAndStructors(VirtioMetalUserClient, IOUserClient)
 enum {
     kInitialBufferCap = 64,
     kMaxFunctionReqBytes = 1u << 20,
+    kMaxDescriptorReqBytes = 65536u,
     kMaxErrorOutBytes = 65536u,
 };
 
@@ -31,6 +32,10 @@ validateOpcodePayloadBounds(uint32_t opcode, uint32_t inLen, uint32_t outCap)
     case KMTL_OP_DESTROY_PIPELINE:
     case KMTL_OP_CREATE_QUEUE:
     case KMTL_OP_DESTROY_QUEUE:
+    case KMTL_OP_DESTROY_TEXTURE:
+    case KMTL_OP_DESTROY_SAMPLER:
+    case KMTL_OP_DESTROY_DEPTH_STENCIL:
+    case KMTL_OP_DESTROY_RENDER_PIPELINE:
         return inLen == 0 && outCap == 0;
     case KMTL_OP_CREATE_LIBRARY_SOURCE:
     case KMTL_OP_CREATE_LIBRARY_DATA:
@@ -43,6 +48,18 @@ validateOpcodePayloadBounds(uint32_t opcode, uint32_t inLen, uint32_t outCap)
         return inLen <= KMTL_MAX_CMD_PAYLOAD && outCap <= kMaxErrorOutBytes;
     case KMTL_OP_WAIT_QUEUE:
         return inLen == 0 && outCap <= kMaxErrorOutBytes;
+    case KMTL_OP_CREATE_TEXTURE:
+    case KMTL_OP_CREATE_SAMPLER:
+    case KMTL_OP_CREATE_DEPTH_STENCIL:
+    case KMTL_OP_CREATE_RENDER_PIPELINE:
+        return inLen > 0 && inLen <= kMaxDescriptorReqBytes && outCap <= kMaxErrorOutBytes;
+    case KMTL_OP_TEXTURE_REPLACE_REGION:
+        return inLen >= sizeof(struct kmtl_tex_region_req) &&
+               inLen <= KMTL_MAX_IN_PAYLOAD &&
+               outCap <= kMaxErrorOutBytes;
+    case KMTL_OP_TEXTURE_GET_BYTES:
+        return inLen == sizeof(struct kmtl_tex_region_req) &&
+               outCap <= KMTL_MAX_OUT_PAYLOAD;
     default:
         return false;
     }

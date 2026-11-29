@@ -1120,17 +1120,22 @@ MTLRemoveDeviceObserver(id observer)
 
 @implementation KidoMTLFunction
 
-- (instancetype)initWithDevice:(KidoMTLDevice *)device handle:(uint64_t)handle name:(NSString *)name
+- (instancetype)initWithDevice:(KidoMTLDevice *)device handle:(uint64_t)handle name:(NSString *)name functionType:(MTLFunctionType)functionType
 {
     self = [super init];
     if (self) {
         _device = [device retain];
         _handle = handle;
         _name = [name copy];
-        _functionType = MTLFunctionTypeKernel;
+        _functionType = functionType ? functionType : MTLFunctionTypeKernel;
         _options = MTLFunctionOptionNone;
     }
     return self;
+}
+
+- (instancetype)initWithDevice:(KidoMTLDevice *)device handle:(uint64_t)handle name:(NSString *)name
+{
+    return [self initWithDevice:device handle:handle name:name functionType:MTLFunctionTypeKernel];
 }
 
 - (void)dealloc
@@ -1323,7 +1328,8 @@ MTLRemoveDeviceObserver(id observer)
     if (error)
         *error = nil;
     free(errBuf);
-    id fn = [[KidoMTLFunction alloc] initWithDevice:_device handle:resp.handle name:name];
+    MTLFunctionType fnType = resp.arg0 ? (MTLFunctionType)resp.arg0 : MTLFunctionTypeKernel;
+    id fn = [[KidoMTLFunction alloc] initWithDevice:_device handle:resp.handle name:name functionType:fnType];
     if (!fn) {
         struct kmtl_req_hdr dreq;
         struct kmtl_resp_hdr dresp;
@@ -1588,6 +1594,7 @@ MTLRemoveDeviceObserver(id observer)
 - (MTLArchitecture *)architecture { return _architecture; }
 - (BOOL)hasUnifiedMemory { return (_info.flags & KMTL_FEAT_UNIFIED_MEMORY) != 0; }
 - (BOOL)supportsBFloat16 { return (_info.flags & KMTL_FEAT_BFLOAT16) != 0; }
+- (BOOL)kidoSupportsGraphics { return (_info.flags & KMTL_FEAT_GRAPHICS) != 0; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return YES; }
 - (BOOL)isRemovable { return (_slotFlags & KMTL_SLOT_FLAG_REMOVABLE) != 0; }

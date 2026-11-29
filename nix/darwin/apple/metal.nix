@@ -19,6 +19,8 @@ let
   mSrcs = [
     "KidoMetalDescriptors"
     "KidoMetalDevice"
+    "KidoMetalTexture"
+    "KidoMetalRender"
     "KidoMetalCommand"
   ];
 in
