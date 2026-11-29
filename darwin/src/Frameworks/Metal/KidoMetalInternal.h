@@ -1430,6 +1430,9 @@ typedef struct KidoMetalTransportOps {
     kern_return_t (*waitTopology)(void *ctx, io_connect_t conn,
                                   uint64_t lastEpoch, uint32_t timeoutMs,
                                   uint64_t *outEpoch, uint32_t *outActive);
+    BOOL (*mapCompletion)(void *ctx, io_connect_t conn,
+                          mach_vm_address_t *outAddr, mach_vm_size_t *outSize,
+                          uint32_t *outSlotCount);
     void *ctx;
 } KidoMetalTransportOps;
 
@@ -1454,11 +1457,15 @@ void KidoMetalResetRegistryForTesting(void);
     MTLArchitecture *_architecture;
     uint64_t _currentAllocatedSize;
     BOOL _shouldMaximizeConcurrentCompilation;
+    const struct kmtl_queue_completion *_completionSlots;
+    mach_vm_size_t _completionMapSize;
+    uint32_t _completionSlotCount;
 }
 - (instancetype)initWithConnect:(io_connect_t)connect info:(const struct kmtl_device_info *)info;
 - (instancetype)initWithConnect:(io_connect_t)connect slotInfo:(const struct kmtl_device_slot_info *)slotInfo;
 - (io_connect_t)ioConnect;
 - (const struct kmtl_device_info *)deviceInfo;
+- (const struct kmtl_queue_completion *)kidoCompletionSlotAtIndex:(uint32_t)slotIndex;
 - (uint32_t)kidoSlotId;
 - (uint32_t)kidoSlotGeneration;
 - (void)kidoMarkRemovalRequested;
@@ -1699,13 +1706,34 @@ typedef struct {
     KidoPendingCommandBuffer *_pending;
     size_t _pendingCount;
     size_t _pendingCap;
+    uint64_t _lastSubmittedSeq;
     uint64_t _completedSeq;
+    const struct kmtl_queue_completion *_compSlot;
+    uint32_t _compGeneration;
 }
 - (instancetype)initWithDevice:(KidoMTLDevice *)device handle:(uint64_t)handle;
+- (instancetype)initWithDevice:(KidoMTLDevice *)device
+                        handle:(uint64_t)handle
+                completionSlot:(uint32_t)slotIndex
+                    generation:(uint32_t)generation;
 - (uint64_t)kidoHandle;
 - (dispatch_queue_t)kidoDispatchQueue;
+- (uint64_t)kidoLastSubmittedSeq;
+- (void)kidoRecordSubmittedSeq:(uint64_t)seq;
 - (uint64_t)kidoCompletedSeq;
 - (void)kidoAdvanceCompletedSeq:(uint64_t)seq;
+- (BOOL)kidoPollCompletionNowForSeq:(uint64_t)seq
+                        elidedEmpty:(BOOL)elidedEmpty
+                          outStatus:(MTLCommandBufferStatus *)outStatus
+                       outErrorCode:(int32_t *)outErrorCode
+                        outGpuStart:(double *)outGpuStart
+                          outGpuEnd:(double *)outGpuEnd;
+- (BOOL)kidoWaitCompletionFastForSeq:(uint64_t)seq
+                         elidedEmpty:(BOOL)elidedEmpty
+                           outStatus:(MTLCommandBufferStatus *)outStatus
+                        outErrorCode:(int32_t *)outErrorCode
+                         outGpuStart:(double *)outGpuStart
+                           outGpuEnd:(double *)outGpuEnd;
 - (void)kidoEnqueueCommandBuffer:(KidoMTLCommandBuffer *)cb;
 - (void)kidoRemoveUncommittedCommandBuffer:(KidoMTLCommandBuffer *)cb;
 - (void)kidoCommitCommandBuffer:(KidoMTLCommandBuffer *)cb;
@@ -1730,7 +1758,10 @@ typedef struct {
     size_t _streamLen;
     size_t _streamCap;
     BOOL _streamOverflow;
+    uint8_t _inlineStream[512];
 
+    id _inlineRetained[4];
+    uint8_t _inlineRetainedCount;
     NSMutableArray *_retainedObjects;
     NSMutableArray *_syncInBuffers;
     NSMutableArray *_writeBackOps;
@@ -1747,11 +1778,14 @@ typedef struct {
 
     pthread_mutex_t _lock;
     dispatch_group_t _doneGroup;
+    BOOL _doneGroupEntered;
     BOOL _enqueued;
     BOOL _committed;
     BOOL _submittedToHost;
     BOOL _submitFailed;
     BOOL _asyncWaitStarted;
+    BOOL _elidedEmpty;
+    int32_t _finalized;
     uint64_t _commitSeq;
 }
 - (instancetype)initWithQueue:(KidoMTLCommandQueue *)queue

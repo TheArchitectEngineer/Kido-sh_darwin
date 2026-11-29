@@ -34,10 +34,15 @@
 @end
 
 @interface KidoMTLCommandBuffer (TestMethods)
+- (id)computeCommandEncoder;
 - (void)commit;
 - (void)waitUntilCompleted;
 - (MTLCommandBufferStatus)status;
 - (NSError *)error;
+@end
+
+@interface KidoMTLComputeCommandEncoder (TestMethods)
+- (void)endEncoding;
 @end
 
 _Static_assert(sizeof(struct kmtl_device_config) == KMTL_DEV_CFG_LEN, "kmtl_device_config must be 80 bytes");
@@ -45,6 +50,8 @@ _Static_assert(offsetof(struct kmtl_device_config, topology_epoch) == KMTL_DEV_C
                "topology_epoch must start at v1 end offset 64");
 _Static_assert(sizeof(struct kmtl_list_devices_hdr) == 16, "kmtl_list_devices_hdr must be 16 bytes");
 _Static_assert(sizeof(struct kmtl_device_slot_info) == 304, "kmtl_device_slot_info must be 304 bytes");
+_Static_assert(sizeof(struct kmtl_queue_completion) == KMTL_COMPLETION_SLOT_SIZE,
+               "kmtl_queue_completion must be 64 bytes");
 
 typedef struct {
     pthread_mutex_t lock;
@@ -378,6 +385,8 @@ main(void)
         pthread_mutex_unlock(&gMock.lock);
 
         KidoMTLCommandBuffer *cb1 = (KidoMTLCommandBuffer *)[q commandBuffer];
+        KidoMTLComputeCommandEncoder *enc1 = (KidoMTLComputeCommandEncoder *)[cb1 computeCommandEncoder];
+        [enc1 endEncoding];
         [cb1 commit];
         [cb1 waitUntilCompleted];
         assert([cb1 status] == MTLCommandBufferStatusError);
@@ -387,7 +396,7 @@ main(void)
         assert([e1 code] == MTLCommandBufferErrorDeviceRemoved);
         assert([d1000 kidoIsRemoved] == YES);
 
-        /* 4b. Subsequent submit on removed device immediately fails with MTLCommandBufferErrorDeviceRemoved */
+        /* 4b. Subsequent empty sync CB on removed device still fails with MTLCommandBufferErrorDeviceRemoved */
         KidoMTLCommandBuffer *cb2 = (KidoMTLCommandBuffer *)[q commandBuffer];
         [cb2 commit];
         [cb2 waitUntilCompleted];

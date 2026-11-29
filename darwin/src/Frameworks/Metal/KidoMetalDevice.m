@@ -1473,8 +1473,50 @@ MTLRemoveDeviceObserver(id observer)
         else if (_info.gpu_family_mask & KMTL_FAM_APPLE1)
             archName = @"applegpu_g13p";
         _architecture = [[MTLArchitecture alloc] initWithName:archName];
+        [self kidoInitCompletionPage];
     }
     return self;
+}
+
+- (void)kidoInitCompletionPage
+{
+    if ((_info.flags & KMTL_FEAT_COMPLETION_PAGE) == 0 || _connect == MACH_PORT_NULL)
+        return;
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    uint32_t slots = 0;
+    if (sTestTransportOps) {
+        if (!sTestTransportOps->mapCompletion)
+            return;
+        if (!sTestTransportOps->mapCompletion(sTestTransportOps->ctx, _connect, &addr, &size, &slots))
+            return;
+    } else {
+        uint64_t outScalars[3] = { 0, 0, 0 };
+        uint32_t outCount = 3;
+        kern_return_t kr = IOConnectCallScalarMethod(_connect, KMTL_UC_SELECTOR_MAP_COMPLETION,
+                                                     NULL, 0, outScalars, &outCount);
+        if (kr != KERN_SUCCESS || outCount < 2 || outScalars[0] == 0 ||
+            outScalars[1] < sizeof(struct kmtl_queue_completion))
+            return;
+        addr = (mach_vm_address_t)outScalars[0];
+        size = (mach_vm_size_t)outScalars[1];
+        uint32_t maxBySize = (uint32_t)(size / sizeof(struct kmtl_queue_completion));
+        slots = (outCount >= 3 && outScalars[2] > 0 && outScalars[2] <= maxBySize)
+            ? (uint32_t)outScalars[2]
+            : maxBySize;
+    }
+    if (addr != 0 && size >= sizeof(struct kmtl_queue_completion) && slots > 0) {
+        _completionSlots = (const struct kmtl_queue_completion *)(uintptr_t)addr;
+        _completionMapSize = size;
+        _completionSlotCount = slots;
+    }
+}
+
+- (const struct kmtl_queue_completion *)kidoCompletionSlotAtIndex:(uint32_t)slotIndex
+{
+    if (!_completionSlots || slotIndex == 0 || slotIndex > _completionSlotCount)
+        return NULL;
+    return &_completionSlots[slotIndex - 1];
 }
 
 - (instancetype)initWithConnect:(io_connect_t)connect info:(const struct kmtl_device_info *)info
@@ -2371,7 +2413,12 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0)
         return nil;
 
-    id q = [[KidoMTLCommandQueue alloc] initWithDevice:self handle:resp.handle];
+    uint32_t compSlot = (uint32_t)resp.arg0;
+    uint32_t compGen  = (uint32_t)resp.arg1;
+    id q = [[KidoMTLCommandQueue alloc] initWithDevice:self
+                                                handle:resp.handle
+                                        completionSlot:compSlot
+                                            generation:compGen];
     if (!q) {
         struct kmtl_req_hdr dreq;
         struct kmtl_resp_hdr dresp;

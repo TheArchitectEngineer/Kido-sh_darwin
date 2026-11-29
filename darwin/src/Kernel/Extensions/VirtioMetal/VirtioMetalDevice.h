@@ -43,11 +43,24 @@ public:
     void releaseWiredBytes(uint64_t bytes);
     bool claimOwnerUid(uid_t uid);
 
+    enum {
+        kMaxInlineInBytes  = 2048u,
+        kMaxInlineOutBytes = 512u,
+    };
+
     IOReturn submitRPC(const struct kmtl_req_hdr *req,
                        IOMemoryDescriptor *inDesc, uint32_t inLen,
                        struct kmtl_resp_hdr *resp,
                        IOMemoryDescriptor *outDesc, uint32_t outCap,
                        bool *outDmaActive = NULL);
+
+    IOReturn submitRPCInline(const struct kmtl_req_hdr *req,
+                             uint64_t inUserPtr, uint32_t inLen,
+                             IOMemoryDescriptor *inDesc,
+                             struct kmtl_resp_hdr *resp,
+                             uint64_t outUserPtr, uint32_t outCap,
+                             IOMemoryDescriptor *outDesc,
+                             bool *outDmaActive = NULL);
 
 private:
     bool readDeviceConfig();
@@ -59,6 +72,7 @@ private:
     void publishAcceleratorProperties();
     void interruptOccurred(IOInterruptEventSource *source, int count);
     void drainLocked();
+    void updateIrqMaskLocked();
     void failLocked(bool broken);
     VirtioMetalSlot *takeSlotLocked();
     void putSlotLocked(VirtioMetalSlot *slot);
@@ -72,6 +86,8 @@ private:
     VirtioMetalSlot *fFreeSlots;
     unsigned fSlotCount;
     unsigned fSlotWaiters;
+    unsigned fSpinners;
+    unsigned fSleepers;
 
     IOLock *fLock;
     IOWorkLoop *fWorkLoop;

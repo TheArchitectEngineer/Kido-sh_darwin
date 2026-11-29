@@ -3,17 +3,45 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #import "KidoMetalInternal.h"
+#include <mach/mach_time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 enum {
-    kCmdErrorBufCap = 8192,
-    kFlushBatchCap  = 32,
-    kKidoSubmitFinal = 0,
-    kKidoSubmitDeferWait = 1,
+    kCmdErrorBufCap       = 512,
+    kFlushBatchCap        = 32,
+    kUserCompletionSpinUs = 250,
+    kKidoSubmitFinal      = 0,
+    kKidoSubmitDeferWait  = 1,
     kKidoSubmitIntermediate = 2,
 };
+
+static inline void
+KidoCpuYield(void)
+{
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
+
+static uint64_t
+KidoUsToMachTicks(uint64_t us)
+{
+    static mach_timebase_info_data_t sTimebase;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        mach_timebase_info(&sTimebase);
+        if (sTimebase.numer == 0 || sTimebase.denom == 0) {
+            sTimebase.numer = 1;
+            sTimebase.denom = 1;
+        }
+    });
+    uint64_t ns = us * 1000ULL;
+    return (uint64_t)(((__uint128_t)ns * sTimebase.denom) / sTimebase.numer);
+}
 
 typedef struct {
     KidoMTLCommandBuffer *cb;
@@ -49,17 +77,29 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
 @implementation KidoMTLCommandQueue
 
-- (instancetype)initWithDevice:(KidoMTLDevice *)device handle:(uint64_t)handle
+- (instancetype)initWithDevice:(KidoMTLDevice *)device
+                        handle:(uint64_t)handle
+                completionSlot:(uint32_t)slotIndex
+                    generation:(uint32_t)generation
 {
     self = [super init];
     if (self) {
         _device = [device retain];
         _handle = handle;
+        if (slotIndex > 0 && generation > 0) {
+            _compSlot = [device kidoCompletionSlotAtIndex:slotIndex];
+            _compGeneration = _compSlot ? generation : 0;
+        }
         _dispatchQueue = dispatch_queue_create("sh.kido.metal.cmdq", DISPATCH_QUEUE_SERIAL);
         pthread_mutex_init(&_submitLock, NULL);
         pthread_cond_init(&_submitCond, NULL);
     }
     return self;
+}
+
+- (instancetype)initWithDevice:(KidoMTLDevice *)device handle:(uint64_t)handle
+{
+    return [self initWithDevice:device handle:handle completionSlot:0 generation:0];
 }
 
 - (void)dealloc
@@ -322,7 +362,28 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
 - (uint64_t)kidoHandle { return _handle; }
 - (dispatch_queue_t)kidoDispatchQueue { return _dispatchQueue; }
-- (uint64_t)kidoCompletedSeq { return __atomic_load_n(&_completedSeq, __ATOMIC_ACQUIRE); }
+- (uint64_t)kidoLastSubmittedSeq { return __atomic_load_n(&_lastSubmittedSeq, __ATOMIC_ACQUIRE); }
+- (void)kidoRecordSubmittedSeq:(uint64_t)seq
+{
+    uint64_t cur = __atomic_load_n(&_lastSubmittedSeq, __ATOMIC_RELAXED);
+    while (seq > cur) {
+        if (__atomic_compare_exchange_n(&_lastSubmittedSeq, &cur, seq, 0,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            break;
+    }
+}
+- (uint64_t)kidoCompletedSeq
+{
+    uint64_t localSeq = __atomic_load_n(&_completedSeq, __ATOMIC_ACQUIRE);
+    if (_compSlot) {
+        uint64_t hwSeq = __atomic_load_n(&_compSlot->completed_seq, __ATOMIC_ACQUIRE);
+        uint32_t gen = __atomic_load_n(&_compSlot->generation, __ATOMIC_ACQUIRE);
+        int32_t err = __atomic_load_n(&_compSlot->last_error, __ATOMIC_RELAXED);
+        if (gen == _compGeneration && err == KMTL_OK && hwSeq > localSeq)
+            return hwSeq;
+    }
+    return localSeq;
+}
 - (void)kidoAdvanceCompletedSeq:(uint64_t)seq
 {
     uint64_t cur = __atomic_load_n(&_completedSeq, __ATOMIC_RELAXED);
@@ -330,6 +391,109 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         if (__atomic_compare_exchange_n(&_completedSeq, &cur, seq, 0,
                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             break;
+    }
+}
+
+- (BOOL)kidoPollCompletionNowForSeq:(uint64_t)seq
+                        elidedEmpty:(BOOL)elidedEmpty
+                          outStatus:(MTLCommandBufferStatus *)outStatus
+                       outErrorCode:(int32_t *)outErrorCode
+                        outGpuStart:(double *)outGpuStart
+                          outGpuEnd:(double *)outGpuEnd
+{
+    const struct kmtl_queue_completion *slot = _compSlot;
+    if (!slot || seq == 0)
+        return NO;
+
+    uint64_t hwSeq = __atomic_load_n(&slot->completed_seq, __ATOMIC_ACQUIRE);
+    uint32_t gen = __atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE);
+    int32_t lastErr = __atomic_load_n(&slot->last_error, __ATOMIC_RELAXED);
+
+    if (gen != _compGeneration) {
+        if (lastErr == KMTL_ERR_DEV_REMOVED) {
+            [_device kidoMarkRemoved];
+            if (outStatus) *outStatus = MTLCommandBufferStatusError;
+            if (outErrorCode) *outErrorCode = KMTL_ERR_DEV_REMOVED;
+            if (outGpuStart) *outGpuStart = 0.0;
+            if (outGpuEnd) *outGpuEnd = 0.0;
+            return YES;
+        }
+        return NO;
+    }
+
+    if (hwSeq < seq) {
+        if (lastErr == KMTL_ERR_DEV_REMOVED) {
+            [_device kidoMarkRemoved];
+            if (outStatus) *outStatus = MTLCommandBufferStatusError;
+            if (outErrorCode) *outErrorCode = KMTL_ERR_DEV_REMOVED;
+            if (outGpuStart) *outGpuStart = 0.0;
+            if (outGpuEnd) *outGpuEnd = 0.0;
+            return YES;
+        }
+        return NO;
+    }
+
+    uint64_t errSeq = __atomic_load_n(&slot->error_seq, __ATOMIC_RELAXED);
+    if (lastErr == KMTL_ERR_DEV_REMOVED) {
+        [_device kidoMarkRemoved];
+        if (outStatus) *outStatus = MTLCommandBufferStatusError;
+        if (outErrorCode) *outErrorCode = KMTL_ERR_DEV_REMOVED;
+        if (outGpuStart) *outGpuStart = 0.0;
+        if (outGpuEnd) *outGpuEnd = 0.0;
+        return YES;
+    }
+
+    if (lastErr != KMTL_OK && errSeq > 0 && errSeq <= seq) {
+        if (!elidedEmpty)
+            return NO; /* Fall back to WAIT_QUEUE for exact per-seq error string. */
+        /* Prior CB failed on GPU, queue drained past seq; elided empty sync CB succeeds. */
+    } else {
+        [self kidoAdvanceCompletedSeq:hwSeq];
+    }
+
+    if (outStatus) *outStatus = MTLCommandBufferStatusCompleted;
+    if (outErrorCode) *outErrorCode = KMTL_OK;
+    if (outGpuStart) *outGpuStart = (double)__atomic_load_n(&slot->gpu_start_ns, __ATOMIC_RELAXED) * 1e-9;
+    if (outGpuEnd) *outGpuEnd = (double)__atomic_load_n(&slot->gpu_end_ns, __ATOMIC_RELAXED) * 1e-9;
+    return YES;
+}
+
+- (BOOL)kidoWaitCompletionFastForSeq:(uint64_t)seq
+                         elidedEmpty:(BOOL)elidedEmpty
+                           outStatus:(MTLCommandBufferStatus *)outStatus
+                        outErrorCode:(int32_t *)outErrorCode
+                         outGpuStart:(double *)outGpuStart
+                           outGpuEnd:(double *)outGpuEnd
+{
+    if (!_compSlot || seq == 0)
+        return NO;
+
+    /* 1. Immediate lockless BAR4 check (~5 ns, zero VM exit). */
+    if ([self kidoPollCompletionNowForSeq:seq
+                              elidedEmpty:elidedEmpty
+                                outStatus:outStatus
+                             outErrorCode:outErrorCode
+                              outGpuStart:outGpuStart
+                                outGpuEnd:outGpuEnd])
+        return YES;
+
+    /* 2. Bounded ~40 us userspace spin on cache-coherent BAR4 slot (~100-300 ns wakeup). */
+    uint64_t deadline = mach_absolute_time() + KidoUsToMachTicks(kUserCompletionSpinUs);
+    const struct kmtl_queue_completion *slot = _compSlot;
+    for (;;) {
+        uint64_t hwSeq = __atomic_load_n(&slot->completed_seq, __ATOMIC_ACQUIRE);
+        uint32_t gen = __atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE);
+        if (hwSeq >= seq || gen != _compGeneration) {
+            return [self kidoPollCompletionNowForSeq:seq
+                                         elidedEmpty:elidedEmpty
+                                           outStatus:outStatus
+                                        outErrorCode:outErrorCode
+                                         outGpuStart:outGpuStart
+                                           outGpuEnd:outGpuEnd];
+        }
+        if (mach_absolute_time() >= deadline)
+            return NO;
+        KidoCpuYield();
     }
 }
 - (id)device { return _device; }
@@ -416,13 +580,9 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         _retainedReferences = retainedReferences;
         _errorOptions = errorOptions;
         _status = MTLCommandBufferStatusNotEnqueued;
-        if (retainedReferences)
-            _retainedObjects = [[NSMutableArray alloc] init];
-        _syncInBuffers = [[NSMutableArray alloc] init];
-        _writeBackOps = [[NSMutableArray alloc] init];
-        _signalEvents = [[NSMutableArray alloc] init];
+        _stream = _inlineStream;
+        _streamCap = sizeof(_inlineStream);
         pthread_mutex_init(&_lock, NULL);
-        _doneGroup = dispatch_group_create();
     }
     return self;
 }
@@ -439,10 +599,13 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         Block_release(_completedHandlers[i]);
     free(_completedHandlers);
 
-    free(_stream);
+    if (_stream && _stream != _inlineStream)
+        free(_stream);
     if (_doneGroup)
         dispatch_release(_doneGroup);
     pthread_mutex_destroy(&_lock);
+    for (uint8_t i = 0; i < _inlineRetainedCount; i++)
+        [_inlineRetained[i] release];
     [_signalEvents release];
     [_eventSteps release];
     [_writeBackOps release];
@@ -476,20 +639,73 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
 - (MTLCommandBufferStatus)status
 {
+    MTLCommandBufferStatus fast = __atomic_load_n(&_status, __ATOMIC_ACQUIRE);
+    if (fast == MTLCommandBufferStatusCompleted || fast == MTLCommandBufferStatusError)
+        return fast;
+
     NSMutableArray *releaseRetained = nil;
+    id inlineDrop[4];
+    uint8_t inlineDropN = 0;
     pthread_mutex_lock(&_lock);
     MTLCommandBufferStatus s = _status;
     if (s == MTLCommandBufferStatusScheduled && _submittedToHost && !_submitFailed &&
         !_asyncWaitStarted && _commitSeq > 0 &&
         _scheduledCount == 0 && _completedCount == 0 &&
-        [_writeBackOps count] == 0 && [_signalEvents count] == 0 &&
-        _commitSeq <= [_queue kidoCompletedSeq]) {
-        s = MTLCommandBufferStatusCompleted;
-        _status = s;
-        releaseRetained = _retainedObjects;
-        _retainedObjects = nil;
+        [_writeBackOps count] == 0 && [_signalEvents count] == 0) {
+        MTLCommandBufferStatus pSt = MTLCommandBufferStatusScheduled;
+        int32_t pErr = KMTL_OK;
+        double gStart = 0.0, gEnd = 0.0;
+        if ([_queue kidoPollCompletionNowForSeq:_commitSeq
+                                    elidedEmpty:_elidedEmpty
+                                      outStatus:&pSt
+                                   outErrorCode:&pErr
+                                    outGpuStart:&gStart
+                                      outGpuEnd:&gEnd]) {
+            if (pSt == MTLCommandBufferStatusCompleted) {
+                s = MTLCommandBufferStatusCompleted;
+                _gpuStartTime = gStart;
+                _gpuEndTime = gEnd;
+                _kernelEndTime = KidoNowSeconds();
+                __atomic_store_n(&_status, s, __ATOMIC_RELEASE);
+                __atomic_store_n(&_finalized, 1, __ATOMIC_RELEASE);
+                inlineDropN = _inlineRetainedCount;
+                for (uint8_t i = 0; i < inlineDropN; i++)
+                    inlineDrop[i] = _inlineRetained[i];
+                _inlineRetainedCount = 0;
+                releaseRetained = _retainedObjects;
+                _retainedObjects = nil;
+            } else if (pSt == MTLCommandBufferStatusError) {
+                s = MTLCommandBufferStatusError;
+                NSInteger code = KidoMapCommandBufferErrorCode(KERN_SUCCESS, pErr);
+                [_error release];
+                _error = [KidoMakeError(MTLCommandBufferErrorDomain, code, NULL, 0,
+                                        @"GPU device was removed") retain];
+                _kernelEndTime = KidoNowSeconds();
+                __atomic_store_n(&_status, s, __ATOMIC_RELEASE);
+                __atomic_store_n(&_finalized, 1, __ATOMIC_RELEASE);
+                inlineDropN = _inlineRetainedCount;
+                for (uint8_t i = 0; i < inlineDropN; i++)
+                    inlineDrop[i] = _inlineRetained[i];
+                _inlineRetainedCount = 0;
+                releaseRetained = _retainedObjects;
+                _retainedObjects = nil;
+            }
+        } else if (_commitSeq <= [_queue kidoCompletedSeq]) {
+            s = MTLCommandBufferStatusCompleted;
+            _kernelEndTime = KidoNowSeconds();
+            __atomic_store_n(&_status, s, __ATOMIC_RELEASE);
+            __atomic_store_n(&_finalized, 1, __ATOMIC_RELEASE);
+            inlineDropN = _inlineRetainedCount;
+            for (uint8_t i = 0; i < inlineDropN; i++)
+                inlineDrop[i] = _inlineRetained[i];
+            _inlineRetainedCount = 0;
+            releaseRetained = _retainedObjects;
+            _retainedObjects = nil;
+        }
     }
     pthread_mutex_unlock(&_lock);
+    for (uint8_t i = 0; i < inlineDropN; i++)
+        [inlineDrop[i] release];
     [releaseRetained release];
     return s;
 }
@@ -507,8 +723,15 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     if (!obj)
         return;
     pthread_mutex_lock(&_lock);
-    if (_retainedReferences && !_committed && _retainedObjects)
-        [_retainedObjects addObject:obj];
+    if (_retainedReferences && !_committed) {
+        if (_inlineRetainedCount < 4) {
+            _inlineRetained[_inlineRetainedCount++] = [obj retain];
+        } else {
+            if (!_retainedObjects)
+                _retainedObjects = [[NSMutableArray alloc] init];
+            [_retainedObjects addObject:obj];
+        }
+    }
     pthread_mutex_unlock(&_lock);
 }
 
@@ -517,8 +740,12 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     if (!buf || ![buf hasNoCopyPointer])
         return;
     pthread_mutex_lock(&_lock);
-    if (!_committed && _syncInBuffers && ![_syncInBuffers containsObject:buf])
-        [_syncInBuffers addObject:buf];
+    if (!_committed) {
+        if (!_syncInBuffers)
+            _syncInBuffers = [[NSMutableArray alloc] init];
+        if (![_syncInBuffers containsObject:buf])
+            [_syncInBuffers addObject:buf];
+    }
     pthread_mutex_unlock(&_lock);
 }
 
@@ -527,7 +754,9 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     if (!buf || ![buf hasNoCopyPointer] || length == 0)
         return;
     pthread_mutex_lock(&_lock);
-    if (!_committed && _writeBackOps) {
+    if (!_committed) {
+        if (!_writeBackOps)
+            _writeBackOps = [[NSMutableArray alloc] init];
         BOOL dup = NO;
         NSUInteger n = [_writeBackOps count];
         for (NSUInteger i = 0; i < n; i++) {
@@ -566,12 +795,19 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         return;
     }
     if (_streamLen + len > _streamCap) {
-        size_t newCap = _streamCap ? (_streamCap * 2) : 4096;
+        size_t newCap = _streamCap >= 4096 ? (_streamCap * 2) : 4096;
         while (newCap < _streamLen + len)
             newCap *= 2;
         if (newCap > KMTL_MAX_CMD_PAYLOAD)
             newCap = KMTL_MAX_CMD_PAYLOAD;
-        uint8_t *nb = (uint8_t *)realloc(_stream, newCap);
+        uint8_t *nb = NULL;
+        if (_stream == _inlineStream) {
+            nb = (uint8_t *)malloc(newCap);
+            if (nb && _streamLen > 0)
+                memcpy(nb, _inlineStream, _streamLen);
+        } else {
+            nb = (uint8_t *)realloc(_stream, newCap);
+        }
         if (!nb) {
             _streamOverflow = YES;
             pthread_mutex_unlock(&_lock);
@@ -607,12 +843,19 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         return;
     }
     if (_streamLen + padded > _streamCap) {
-        size_t newCap = _streamCap ? (_streamCap * 2) : 4096;
+        size_t newCap = _streamCap >= 4096 ? (_streamCap * 2) : 4096;
         while (newCap < _streamLen + padded)
             newCap *= 2;
         if (newCap > KMTL_MAX_CMD_PAYLOAD)
             newCap = KMTL_MAX_CMD_PAYLOAD;
-        uint8_t *nb = (uint8_t *)realloc(_stream, newCap);
+        uint8_t *nb = NULL;
+        if (_stream == _inlineStream) {
+            nb = (uint8_t *)malloc(newCap);
+            if (nb && _streamLen > 0)
+                memcpy(nb, _inlineStream, _streamLen);
+        } else {
+            nb = (uint8_t *)realloc(_stream, newCap);
+        }
         if (!nb) {
             _streamOverflow = YES;
             pthread_mutex_unlock(&_lock);
@@ -639,7 +882,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     if (!_enqueued && !_committed) {
         _enqueued = YES;
         if (_status == MTLCommandBufferStatusNotEnqueued)
-            _status = MTLCommandBufferStatusEnqueued;
+            __atomic_store_n(&_status, MTLCommandBufferStatusEnqueued, __ATOMIC_RELEASE);
         did = YES;
     }
     pthread_mutex_unlock(&_lock);
@@ -655,7 +898,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     }
     _committed = YES;
     _enqueued = YES;
-    _status = MTLCommandBufferStatusCommitted;
+    __atomic_store_n(&_status, MTLCommandBufferStatusCommitted, __ATOMIC_RELEASE);
     _kernelStartTime = KidoNowSeconds();
     pthread_mutex_unlock(&_lock);
     return YES;
@@ -734,7 +977,12 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
             copied = NULL;
             if (_submittedToHost && !_submitFailed && !_asyncWaitStarted && _commitSeq > 0) {
                 _asyncWaitStarted = YES;
-                dispatch_group_enter(_doneGroup);
+                if (!_doneGroup)
+                    _doneGroup = dispatch_group_create();
+                if (!_doneGroupEntered) {
+                    _doneGroupEntered = YES;
+                    dispatch_group_enter(_doneGroup);
+                }
                 seq = _commitSeq;
                 startAsync = YES;
             }
@@ -777,6 +1025,8 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     NSArray *wbList = nil;
     NSArray *sigList = nil;
     NSMutableArray *releaseRetained = nil;
+    id inlineDrop[4];
+    uint8_t inlineDropN = 0;
     MTLCommandBufferHandler *schedList = NULL;
     size_t schedN = 0;
     MTLCommandBufferHandler *compList = NULL;
@@ -806,7 +1056,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         [_error release];
         _error = err;
     }
-    _status = finalStatus;
+    __atomic_store_n(&_status, finalStatus, __ATOMIC_RELEASE);
     schedList = _scheduledHandlers;
     schedN = _scheduledCount;
     _scheduledHandlers = NULL;
@@ -817,6 +1067,10 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     _completedHandlers = NULL;
     _completedCount = 0;
     _completedCap = 0;
+    inlineDropN = _inlineRetainedCount;
+    for (uint8_t i = 0; i < inlineDropN; i++)
+        inlineDrop[i] = _inlineRetained[i];
+    _inlineRetainedCount = 0;
     releaseRetained = _retainedObjects;
     _retainedObjects = nil;
     pthread_mutex_unlock(&_lock);
@@ -842,7 +1096,29 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     }
     free(compList);
 
+    for (uint8_t i = 0; i < inlineDropN; i++)
+        [inlineDrop[i] release];
     [releaseRetained release];
+    __atomic_store_n(&_finalized, 1, __ATOMIC_RELEASE);
+}
+
+- (void)kidoSignalDoneGroup
+{
+    dispatch_group_t grp = NULL;
+    BOOL shouldLeave = NO;
+    pthread_mutex_lock(&_lock);
+    _asyncWaitStarted = NO;
+    if (_doneGroupEntered && _doneGroup) {
+        grp = _doneGroup;
+        dispatch_retain(grp);
+        _doneGroupEntered = NO;
+        shouldLeave = YES;
+    }
+    pthread_mutex_unlock(&_lock);
+    if (shouldLeave && grp) {
+        dispatch_group_leave(grp);
+        dispatch_release(grp);
+    }
 }
 
 - (void)kidoWaitAndFinalizeSeq:(uint64_t)seq
@@ -854,16 +1130,42 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
     pthread_mutex_lock(&_lock);
     BOOL failed = _submitFailed;
+    BOOL isElided = _elidedEmpty;
     MTLCommandBufferStatus curStatus = _status;
     pthread_mutex_unlock(&_lock);
 
     if (failed) {
         [self kidoFinalizeWithStatus:curStatus error:nil gpuStart:0.0 gpuEnd:0.0];
-        dispatch_group_leave(_doneGroup);
+        [self kidoSignalDoneGroup];
         return;
     }
 
-    char *errBuf = (char *)malloc(kCmdErrorBufCap);
+    if (seq == 0) {
+        [self kidoFinalizeWithStatus:MTLCommandBufferStatusCompleted error:nil gpuStart:0.0 gpuEnd:0.0];
+        [self kidoSignalDoneGroup];
+        return;
+    }
+
+    int32_t fastErrCode = KMTL_OK;
+    if ([_queue kidoWaitCompletionFastForSeq:seq
+                                 elidedEmpty:isElided
+                                   outStatus:&finalStatus
+                                outErrorCode:&fastErrCode
+                                 outGpuStart:&gpuStart
+                                   outGpuEnd:&gpuEnd]) {
+        if (finalStatus == MTLCommandBufferStatusError) {
+            NSInteger code = KidoMapCommandBufferErrorCode(KERN_SUCCESS, fastErrCode);
+            NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
+                ? @"GPU device was removed"
+                : @"GPU command buffer execution failed";
+            err = [KidoMakeError(MTLCommandBufferErrorDomain, code, NULL, 0, fallback) retain];
+        }
+        [self kidoFinalizeWithStatus:finalStatus error:err gpuStart:gpuStart gpuEnd:gpuEnd];
+        [self kidoSignalDoneGroup];
+        return;
+    }
+
+    char errBuf[kCmdErrorBufCap];
     struct kmtl_req_hdr req;
     struct kmtl_resp_hdr resp;
     memset(&req, 0, sizeof(req));
@@ -877,15 +1179,20 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                               inLen:0
                                resp:&resp
                              outBuf:errBuf
-                             outCap:errBuf ? kCmdErrorBufCap : 0];
+                             outCap:kCmdErrorBufCap];
     if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
-        finalStatus = MTLCommandBufferStatusError;
-        NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
-        NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
-            ? @"GPU device was removed"
-            : @"GPU command buffer execution failed";
-        err = [KidoMakeError(MTLCommandBufferErrorDomain, code, errBuf, resp.extra_len,
-                             fallback) retain];
+        if (isElided && kr == KERN_SUCCESS && resp.status == KMTL_ERR_GPU) {
+            /* Prior CB on queue failed on GPU; queue has drained past seq and this empty sync CB has no commands. */
+            finalStatus = MTLCommandBufferStatusCompleted;
+        } else {
+            finalStatus = MTLCommandBufferStatusError;
+            NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
+            NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
+                ? @"GPU device was removed"
+                : @"GPU command buffer execution failed";
+            err = [KidoMakeError(MTLCommandBufferErrorDomain, code, errBuf, resp.extra_len,
+                                 fallback) retain];
+        }
     } else {
         gpuStart = (double)resp.arg0 * 1e-9;
         gpuEnd   = (double)resp.arg1 * 1e-9;
@@ -893,10 +1200,9 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         if (cleanUpTo > 0)
             [_queue kidoAdvanceCompletedSeq:cleanUpTo];
     }
-    free(errBuf);
 
     [self kidoFinalizeWithStatus:finalStatus error:err gpuStart:gpuStart gpuEnd:gpuEnd];
-    dispatch_group_leave(_doneGroup);
+    [self kidoSignalDoneGroup];
 }
 
 - (void)kidoStartAsyncWaitWithSeq:(uint64_t)seq
@@ -974,7 +1280,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                 err = [KidoMakeError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorOutOfMemory,
                                      NULL, 0, @"command stream exceeded maximum payload size") retain];
             } else {
-                char *errBuf = (char *)malloc(kCmdErrorBufCap);
+                char errBuf[kCmdErrorBufCap];
                 struct kmtl_req_hdr req;
                 struct kmtl_resp_hdr resp;
                 memset(&req, 0, sizeof(req));
@@ -987,7 +1293,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                                           inLen:(uint32_t)sliceLen
                                            resp:&resp
                                          outBuf:errBuf
-                                         outCap:errBuf ? kCmdErrorBufCap : 0];
+                                         outCap:kCmdErrorBufCap];
                 if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
                     ok = NO;
                     NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
@@ -998,8 +1304,8 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                                          fallback) retain];
                 } else {
                     seq = resp.arg0;
+                    [_queue kidoRecordSubmittedSeq:seq];
                 }
-                free(errBuf);
             }
             free(sliceCopy);
 
@@ -1008,7 +1314,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                 _submitFailed = YES;
                 [_error release];
                 _error = err;
-                _status = MTLCommandBufferStatusError;
+                __atomic_store_n(&_status, MTLCommandBufferStatusError, __ATOMIC_RELEASE);
                 pthread_mutex_unlock(&_lock);
             }
             if (outInterSeq) *outInterSeq = seq;
@@ -1032,11 +1338,14 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     }
 
     /* No waits remain: move trailing signals to _signalEvents for final completion. */
-    if (_submittedStepIdx < stepCount && _signalEvents) {
+    if (_submittedStepIdx < stepCount) {
         for (size_t s = _submittedStepIdx; s < stepCount; s++) {
             KidoEventOp *op = (KidoEventOp *)[_eventSteps objectAtIndex:s];
-            if (!op->isWait)
+            if (!op->isWait) {
+                if (!_signalEvents)
+                    _signalEvents = [[NSMutableArray alloc] init];
                 [_signalEvents addObject:op];
+            }
         }
     }
     _submittedStepIdx = stepCount;
@@ -1050,42 +1359,67 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 {
     if (submitFailed)
         return;
-    char *errBuf = (char *)malloc(kCmdErrorBufCap);
-    struct kmtl_req_hdr req;
-    struct kmtl_resp_hdr resp;
-    memset(&req, 0, sizeof(req));
-    memset(&resp, 0, sizeof(resp));
-    req.opcode = KMTL_OP_WAIT_QUEUE;
-    req.handle = [_queue kidoHandle];
-    req.arg0   = seq;
 
-    kern_return_t kr = [_device rpc:&req
-                              inBuf:NULL
-                              inLen:0
-                               resp:&resp
-                             outBuf:errBuf
-                             outCap:errBuf ? kCmdErrorBufCap : 0];
-    if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
-        NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
-        NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
-            ? @"GPU device was removed"
-            : @"GPU command buffer execution failed";
-        NSError *err = [KidoMakeError(MTLCommandBufferErrorDomain, code, errBuf, resp.extra_len,
-                                      fallback) retain];
-        free(errBuf);
-        pthread_mutex_lock(&_lock);
-        _submitFailed = YES;
-        [_error release];
-        _error = err;
-        _status = MTLCommandBufferStatusError;
-        pthread_mutex_unlock(&_lock);
-        return;
+    MTLCommandBufferStatus fastStatus = MTLCommandBufferStatusCompleted;
+    int32_t fastErrCode = KMTL_OK;
+    double g0 = 0.0, g1 = 0.0;
+    BOOL fastResolved = [_queue kidoWaitCompletionFastForSeq:seq
+                                                 elidedEmpty:NO
+                                                   outStatus:&fastStatus
+                                                outErrorCode:&fastErrCode
+                                                 outGpuStart:&g0
+                                                   outGpuEnd:&g1];
+    if (fastResolved) {
+        if (fastStatus == MTLCommandBufferStatusError) {
+            NSInteger code = KidoMapCommandBufferErrorCode(KERN_SUCCESS, fastErrCode);
+            NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
+                ? @"GPU device was removed"
+                : @"GPU command buffer execution failed";
+            NSError *err = [KidoMakeError(MTLCommandBufferErrorDomain, code, NULL, 0, fallback) retain];
+            pthread_mutex_lock(&_lock);
+            _submitFailed = YES;
+            [_error release];
+            _error = err;
+            __atomic_store_n(&_status, MTLCommandBufferStatusError, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&_lock);
+            return;
+        }
+    } else {
+        char errBuf[kCmdErrorBufCap];
+        struct kmtl_req_hdr req;
+        struct kmtl_resp_hdr resp;
+        memset(&req, 0, sizeof(req));
+        memset(&resp, 0, sizeof(resp));
+        req.opcode = KMTL_OP_WAIT_QUEUE;
+        req.handle = [_queue kidoHandle];
+        req.arg0   = seq;
+
+        kern_return_t kr = [_device rpc:&req
+                                  inBuf:NULL
+                                  inLen:0
+                                   resp:&resp
+                                 outBuf:errBuf
+                                 outCap:kCmdErrorBufCap];
+        if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
+            NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
+            NSString *fallback = (code == MTLCommandBufferErrorDeviceRemoved)
+                ? @"GPU device was removed"
+                : @"GPU command buffer execution failed";
+            NSError *err = [KidoMakeError(MTLCommandBufferErrorDomain, code, errBuf, resp.extra_len,
+                                          fallback) retain];
+            pthread_mutex_lock(&_lock);
+            _submitFailed = YES;
+            [_error release];
+            _error = err;
+            __atomic_store_n(&_status, MTLCommandBufferStatusError, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&_lock);
+            return;
+        }
+
+        uint64_t cleanUpTo = (resp.handle > 0 && resp.handle <= seq) ? (resp.handle - 1) : seq;
+        if (cleanUpTo > 0)
+            [_queue kidoAdvanceCompletedSeq:cleanUpTo];
     }
-    free(errBuf);
-
-    uint64_t cleanUpTo = (resp.handle > 0 && resp.handle <= seq) ? (resp.handle - 1) : seq;
-    if (cleanUpTo > 0)
-        [_queue kidoAdvanceCompletedSeq:cleanUpTo];
 
     NSUInteger sigCount = [signals count];
     for (NSUInteger i = 0; i < sigCount; i++) {
@@ -1099,22 +1433,28 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     *outSeq = 0;
 
     uint8_t *streamPtr = NULL;
+    BOOL streamOnHeap = NO;
     size_t streamOff = 0;
     size_t streamLen = 0;
     BOOL overflow = NO;
     BOOL alreadyFailed = NO;
+    BOOL hasWriteBack = NO;
     NSArray *stepsList = nil;
     NSArray *syncInList = nil;
 
     pthread_mutex_lock(&_lock);
     streamPtr = _stream;
+    streamOnHeap = (_stream != NULL && _stream != _inlineStream);
     streamOff = _submittedStreamOff <= _streamLen ? _submittedStreamOff : _streamLen;
     streamLen = _streamLen - streamOff;
     overflow = _streamOverflow;
     alreadyFailed = _submitFailed;
-    _stream = NULL;
+    hasWriteBack = ([_writeBackOps count] > 0);
+    if (streamOnHeap) {
+        _stream = NULL;
+        _streamCap = 0;
+    }
     _streamLen = 0;
-    _streamCap = 0;
     _submittedStreamOff = 0;
     stepsList = _eventSteps;
     _eventSteps = nil;
@@ -1137,6 +1477,10 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     NSError *err = nil;
     uint64_t seq = 0;
     BOOL ok = !alreadyFailed;
+    BOOL elidedEmpty = NO;
+    BOOL completedNow = NO;
+    double fastGpuStart = 0.0;
+    double fastGpuEnd = 0.0;
 
     if (!ok) {
         /* Error already stored from failed intermediate slice. */
@@ -1148,8 +1492,37 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         ok = NO;
         err = [KidoMakeError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorOutOfMemory,
                              NULL, 0, @"command stream exceeded maximum payload size") retain];
+    } else if (streamLen == 0 && !hasWriteBack) {
+        /*
+         * Pure empty sync or guest-side shared-event barrier (e.g. MLX mx::synchronize()
+         * and CommandEncoder::signal_event()): elide the host KMTL_OP_COMMIT_COMMAND_BUFFER
+         * RPC and bind directly to the queue's last submitted seq.
+         */
+        elidedEmpty = YES;
+        seq = [_queue kidoLastSubmittedSeq];
+        if (seq == 0) {
+            completedNow = YES;
+        } else {
+            MTLCommandBufferStatus pSt = MTLCommandBufferStatusScheduled;
+            int32_t pErr = KMTL_OK;
+            if ([_queue kidoPollCompletionNowForSeq:seq
+                                        elidedEmpty:YES
+                                          outStatus:&pSt
+                                       outErrorCode:&pErr
+                                        outGpuStart:&fastGpuStart
+                                          outGpuEnd:&fastGpuEnd]) {
+                if (pSt == MTLCommandBufferStatusError) {
+                    ok = NO;
+                    NSInteger code = KidoMapCommandBufferErrorCode(KERN_SUCCESS, pErr);
+                    err = [KidoMakeError(MTLCommandBufferErrorDomain, code, NULL, 0,
+                                         @"GPU device was removed") retain];
+                } else if (pSt == MTLCommandBufferStatusCompleted) {
+                    completedNow = YES;
+                }
+            }
+        }
     } else {
-        char *errBuf = (char *)malloc(kCmdErrorBufCap);
+        char errBuf[kCmdErrorBufCap];
         struct kmtl_req_hdr req;
         struct kmtl_resp_hdr resp;
         memset(&req, 0, sizeof(req));
@@ -1163,7 +1536,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                                   inLen:(uint32_t)streamLen
                                    resp:&resp
                                  outBuf:errBuf
-                                 outCap:errBuf ? kCmdErrorBufCap : 0];
+                                 outCap:kCmdErrorBufCap];
         if (kr != KERN_SUCCESS || resp.status != KMTL_OK) {
             ok = NO;
             NSInteger code = KidoMapCommandBufferErrorCode(kr, resp.status);
@@ -1174,19 +1547,23 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                                  fallback) retain];
         } else {
             seq = resp.arg0;
+            [_queue kidoRecordSubmittedSeq:seq];
         }
-        free(errBuf);
     }
 
-    free(streamPtr);
+    if (streamOnHeap)
+        free(streamPtr);
 
     BOOL needAsync = NO;
     NSMutableArray *dropWB = nil;
     NSMutableArray *dropSig = nil;
     NSMutableArray *dropRet = nil;
+    id inlineDrop[4];
+    uint8_t inlineDropN = 0;
 
     pthread_mutex_lock(&_lock);
     _commitSeq = seq;
+    _elidedEmpty = elidedEmpty;
     _submittedToHost = YES;
     if (!ok) {
         _submitFailed = YES;
@@ -1194,26 +1571,54 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
             [_error release];
             _error = err;
         }
-        _status = MTLCommandBufferStatusError;
+        __atomic_store_n(&_status, MTLCommandBufferStatusError, __ATOMIC_RELEASE);
         _kernelEndTime = KidoNowSeconds();
         if (_scheduledCount > 0 || _completedCount > 0) {
             _asyncWaitStarted = YES;
-            dispatch_group_enter(_doneGroup);
+            if (!_doneGroup)
+                _doneGroup = dispatch_group_create();
+            if (!_doneGroupEntered) {
+                _doneGroupEntered = YES;
+                dispatch_group_enter(_doneGroup);
+            }
             needAsync = YES;
         } else {
             dropWB = _writeBackOps;
             _writeBackOps = nil;
             dropSig = _signalEvents;
             _signalEvents = nil;
+            inlineDropN = _inlineRetainedCount;
+            for (uint8_t i = 0; i < inlineDropN; i++)
+                inlineDrop[i] = _inlineRetained[i];
+            _inlineRetainedCount = 0;
             dropRet = _retainedObjects;
             _retainedObjects = nil;
+            __atomic_store_n(&_finalized, 1, __ATOMIC_RELEASE);
         }
+    } else if (completedNow && _scheduledCount == 0 && _completedCount == 0 &&
+               [_writeBackOps count] == 0 && [_signalEvents count] == 0) {
+        _kernelEndTime = KidoNowSeconds();
+        _gpuStartTime = fastGpuStart;
+        _gpuEndTime = fastGpuEnd;
+        __atomic_store_n(&_status, MTLCommandBufferStatusCompleted, __ATOMIC_RELEASE);
+        inlineDropN = _inlineRetainedCount;
+        for (uint8_t i = 0; i < inlineDropN; i++)
+            inlineDrop[i] = _inlineRetained[i];
+        _inlineRetainedCount = 0;
+        dropRet = _retainedObjects;
+        _retainedObjects = nil;
+        __atomic_store_n(&_finalized, 1, __ATOMIC_RELEASE);
     } else {
-        _status = MTLCommandBufferStatusScheduled;
+        __atomic_store_n(&_status, MTLCommandBufferStatusScheduled, __ATOMIC_RELEASE);
         if (_scheduledCount > 0 || _completedCount > 0 ||
             [_writeBackOps count] > 0 || [_signalEvents count] > 0) {
             _asyncWaitStarted = YES;
-            dispatch_group_enter(_doneGroup);
+            if (!_doneGroup)
+                _doneGroup = dispatch_group_create();
+            if (!_doneGroupEntered) {
+                _doneGroupEntered = YES;
+                dispatch_group_enter(_doneGroup);
+            }
             needAsync = YES;
         }
     }
@@ -1221,6 +1626,8 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
     [dropWB release];
     [dropSig release];
+    for (uint8_t i = 0; i < inlineDropN; i++)
+        [inlineDrop[i] release];
     [dropRet release];
 
     *outSeq = seq;
@@ -1248,16 +1655,31 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
 - (void)waitUntilCompleted
 {
+    if (__atomic_load_n(&_finalized, __ATOMIC_ACQUIRE))
+        return;
+
+    dispatch_group_t waitGrp = NULL;
     pthread_mutex_lock(&_lock);
     if (!_committed) {
         pthread_mutex_unlock(&_lock);
         return;
     }
     if (_status == MTLCommandBufferStatusCompleted || _status == MTLCommandBufferStatusError) {
-        BOOL waitGroup = _asyncWaitStarted;
+        if (_asyncWaitStarted) {
+            if (!_doneGroup)
+                _doneGroup = dispatch_group_create();
+            if (!_doneGroupEntered) {
+                _doneGroupEntered = YES;
+                dispatch_group_enter(_doneGroup);
+            }
+            waitGrp = _doneGroup;
+            dispatch_retain(waitGrp);
+        }
         pthread_mutex_unlock(&_lock);
-        if (waitGroup)
-            dispatch_group_wait(_doneGroup, DISPATCH_TIME_FOREVER);
+        if (waitGrp) {
+            dispatch_group_wait(waitGrp, DISPATCH_TIME_FOREVER);
+            dispatch_release(waitGrp);
+        }
         return;
     }
     BOOL submitted = _submittedToHost;
@@ -1266,28 +1688,45 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     if (!submitted)
         [_queue kidoWaitUntilSubmitted:self];
 
-    BOOL waitExisting = NO;
     uint64_t seq = 0;
 
     pthread_mutex_lock(&_lock);
     if (_status == MTLCommandBufferStatusCompleted || _status == MTLCommandBufferStatusError) {
-        waitExisting = _asyncWaitStarted;
+        if (_asyncWaitStarted) {
+            if (!_doneGroup)
+                _doneGroup = dispatch_group_create();
+            if (!_doneGroupEntered) {
+                _doneGroupEntered = YES;
+                dispatch_group_enter(_doneGroup);
+            }
+            waitGrp = _doneGroup;
+            dispatch_retain(waitGrp);
+        }
         pthread_mutex_unlock(&_lock);
-        if (waitExisting)
-            dispatch_group_wait(_doneGroup, DISPATCH_TIME_FOREVER);
+        if (waitGrp) {
+            dispatch_group_wait(waitGrp, DISPATCH_TIME_FOREVER);
+            dispatch_release(waitGrp);
+        }
         return;
     }
     if (_asyncWaitStarted) {
-        waitExisting = YES;
+        if (!_doneGroup)
+            _doneGroup = dispatch_group_create();
+        if (!_doneGroupEntered) {
+            _doneGroupEntered = YES;
+            dispatch_group_enter(_doneGroup);
+        }
+        waitGrp = _doneGroup;
+        dispatch_retain(waitGrp);
     } else {
         _asyncWaitStarted = YES;
-        dispatch_group_enter(_doneGroup);
         seq = _commitSeq;
     }
     pthread_mutex_unlock(&_lock);
 
-    if (waitExisting) {
-        dispatch_group_wait(_doneGroup, DISPATCH_TIME_FOREVER);
+    if (waitGrp) {
+        dispatch_group_wait(waitGrp, DISPATCH_TIME_FOREVER);
+        dispatch_release(waitGrp);
     } else {
         [self kidoWaitAndFinalizeSeq:seq];
     }

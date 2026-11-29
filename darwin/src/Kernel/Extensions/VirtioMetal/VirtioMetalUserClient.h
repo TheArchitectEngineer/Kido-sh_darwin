@@ -40,6 +40,7 @@ private:
     IOReturn handleUnmapBuffer(IOExternalMethodArguments *args);
     IOReturn handleOpenSlot(IOExternalMethodArguments *args);
     IOReturn handleWaitTopology(IOExternalMethodArguments *args);
+    IOReturn handleMapCompletion(IOExternalMethodArguments *args);
     bool recordBufferLocked(uint64_t handle, uint64_t shmOffset, uint64_t alignedLen);
     bool removeBufferLocked(uint64_t handle, IOMemoryDescriptor **outDesc, IOMemoryMap **outMap);
     VirtioMetalBufferEntry *findBufferLocked(uint64_t handle);
@@ -60,4 +61,10 @@ private:
     VirtioMetalBufferEntry *fBuffers;
     uint32_t fBufferCount;
     uint32_t fBufferCap;
+
+    IOMemoryDescriptor *fCompDesc;
+    IOMemoryMap *fCompMap;
+    uint64_t fCompShmOffset;
+    uint64_t fCompLen;
+    uint32_t fCompSlotCount;
 };

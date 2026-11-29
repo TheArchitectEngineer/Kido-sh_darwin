@@ -50,9 +50,14 @@
 - (id)blitCommandEncoder;
 - (void)encodeSignalEvent:(id)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id)event value:(uint64_t)value;
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block;
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block;
 - (void)commit;
 - (void)waitUntilCompleted;
 - (MTLCommandBufferStatus)status;
+- (NSError *)error;
+- (double)GPUStartTime;
+- (double)GPUEndTime;
 @end
 
 @interface KidoMTLRenderCommandEncoder (GfxTestMethods)
@@ -106,9 +111,14 @@ typedef struct {
     uint32_t gfxRpcCount;
     uint32_t getBytesCalls;
     uint32_t commitCount;
+    uint32_t waitQueueCount;
+    uint32_t mapCompletionCalls;
+    uint32_t nextCompSlot;
+    BOOL failWaitWithGpuError;
     uint8_t *lastStream;
     size_t lastStreamLen;
     uint8_t fakeShmPage[16384];
+    struct kmtl_queue_completion compPage[KMTL_MAX_COMPLETION_SLOTS];
 } GfxMock;
 
 static GfxMock gMock;
@@ -142,6 +152,20 @@ static BOOL mockMapBuffer(void *ctx, io_connect_t conn, uint64_t handle,
     return YES;
 }
 static void mockUnmapBuffer(void *ctx, io_connect_t conn, uint64_t handle) { (void)ctx; (void)conn; (void)handle; }
+static BOOL mockMapCompletion(void *ctx, io_connect_t conn,
+                              mach_vm_address_t *outAddr, mach_vm_size_t *outSize,
+                              uint32_t *outSlotCount)
+{
+    GfxMock *m = (GfxMock *)ctx;
+    (void)conn;
+    pthread_mutex_lock(&m->lock);
+    m->mapCompletionCalls++;
+    pthread_mutex_unlock(&m->lock);
+    *outAddr = (mach_vm_address_t)(uintptr_t)m->compPage;
+    *outSize = sizeof(m->compPage);
+    *outSlotCount = KMTL_MAX_COMPLETION_SLOTS;
+    return YES;
+}
 static kern_return_t mockWaitTopology(void *ctx, io_connect_t conn, uint64_t lastEpoch, uint32_t timeoutMs,
                                       uint64_t *outEpoch, uint32_t *outActive)
 {
@@ -199,6 +223,13 @@ mockRPC(void *ctx, io_connect_t conn, const struct kmtl_uc_call *call, struct km
     case KMTL_OP_CREATE_QUEUE:
         resp->status = KMTL_OK;
         resp->handle = ++m->nextHandle;
+        if (conn == (io_connect_t)0x200u && m->nextCompSlot < KMTL_MAX_COMPLETION_SLOTS) {
+            uint32_t idx = m->nextCompSlot++;
+            memset(&m->compPage[idx], 0, sizeof(m->compPage[idx]));
+            __atomic_store_n(&m->compPage[idx].generation, 1u, __ATOMIC_RELEASE);
+            resp->arg0 = (uint64_t)(idx + 1u);
+            resp->arg1 = 1ULL;
+        }
         break;
     case KMTL_OP_CREATE_TEXTURE: {
         m->gfxRpcCount++;
@@ -270,8 +301,19 @@ mockRPC(void *ctx, io_connect_t conn, const struct kmtl_uc_call *call, struct km
         break;
     }
     case KMTL_OP_WAIT_QUEUE:
-        resp->status = KMTL_OK;
-        resp->handle = 0;
+        m->waitQueueCount++;
+        if (m->failWaitWithGpuError) {
+            resp->status = KMTL_ERR_GPU;
+            const char *msg = "mock GPU fault";
+            uint32_t mlen = (uint32_t)strlen(msg);
+            if (call->out_ptr && call->out_cap >= mlen) {
+                memcpy((void *)(uintptr_t)call->out_ptr, msg, mlen);
+                resp->extra_len = mlen;
+            }
+        } else {
+            resp->status = KMTL_OK;
+            resp->handle = 0;
+        }
         break;
     case KMTL_OP_DESTROY_BUFFER:
     case KMTL_OP_DESTROY_LIBRARY:
@@ -349,6 +391,31 @@ sharedEventHelperThread(void *arg)
     return NULL;
 }
 
+typedef struct {
+    struct kmtl_queue_completion *slot;
+    uint64_t targetSeq;
+    uint64_t gpuStartNs;
+    uint64_t gpuEndNs;
+    int32_t ready;
+    int32_t go;
+} AsyncCompCtx;
+
+static void *
+asyncCompleteThread(void *arg)
+{
+    AsyncCompCtx *c = (AsyncCompCtx *)arg;
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&c->go, __ATOMIC_ACQUIRE)) {
+        asm volatile("" ::: "memory");
+    }
+    /* Brief ~2 us delay so waitUntilCompleted enters the userspace BAR4 spin loop. */
+    for (volatile int i = 0; i < 200; i++) {}
+    __atomic_store_n(&c->slot->gpu_start_ns, c->gpuStartNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->slot->gpu_end_ns, c->gpuEndNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->slot->completed_seq, c->targetSeq, __ATOMIC_RELEASE);
+    return NULL;
+}
+
 int
 main(void)
 {
@@ -356,7 +423,9 @@ main(void)
         memset(&gMock, 0, sizeof(gMock));
         pthread_mutex_init(&gMock.lock, NULL);
 
-        gMock.slots[0] = makeSlot(0, "Apple M5 Max (Graphics)", KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE | KMTL_FEAT_GRAPHICS);
+        gMock.slots[0] = makeSlot(0, "Apple M5 Max (Graphics)",
+                                  KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE |
+                                  KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE);
         gMock.slots[1] = makeSlot(1, "H200 Compute-Only", KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE);
         gMock.slotCount = 2;
 
@@ -368,6 +437,7 @@ main(void)
             .mapBuffer = mockMapBuffer,
             .unmapBuffer = mockUnmapBuffer,
             .waitTopology = mockWaitTopology,
+            .mapCompletion = mockMapCompletion,
             .ctx = &gMock,
         };
         KidoMetalSetTransportOpsForTesting(&ops);
@@ -633,6 +703,155 @@ main(void)
         assert(ev2.signaledValue == 3);
         assert(gMock.commitCount == commitsBefore + 2); /* Pre-wait slice + post-wait slice. */
         [ev2 release];
+
+        /* 6. Empty sync CB elision + BAR4 atomic completion page fast path. */
+        assert(gMock.mapCompletionCalls == 1); /* Only slot 0 advertises KMTL_FEAT_COMPLETION_PAGE. */
+        KidoMTLCommandQueue *llq = (KidoMTLCommandQueue *)[gfxDev newCommandQueue];
+        assert(llq != nil);
+        uint32_t llSlotIdx = gMock.nextCompSlot - 1;
+        struct kmtl_queue_completion *llSlot = &gMock.compPage[llSlotIdx];
+
+        /* 6a. Empty CB on fresh queue (lastSubmittedSeq == 0): 0 COMMIT and 0 WAIT_QUEUE RPCs! */
+        uint32_t c0 = gMock.commitCount;
+        uint32_t w0 = gMock.waitQueueCount;
+        KidoMTLCommandBuffer *emptyIdle = (KidoMTLCommandBuffer *)[llq commandBuffer];
+        [emptyIdle commit];
+        assert([emptyIdle status] == MTLCommandBufferStatusCompleted);
+        [emptyIdle waitUntilCompleted];
+        assert(gMock.commitCount == c0);
+        assert(gMock.waitQueueCount == w0);
+
+        /* 6b. Empty CB on fresh queue with scheduled+completed handlers still invokes both with 0 RPCs! */
+        __block int schedFired = 0;
+        __block int compFired = 0;
+        KidoMTLCommandBuffer *emptyWithHandlers = (KidoMTLCommandBuffer *)[llq commandBuffer];
+        [emptyWithHandlers addScheduledHandler:^(id c) { (void)c; __atomic_add_fetch(&schedFired, 1, __ATOMIC_RELAXED); }];
+        [emptyWithHandlers addCompletedHandler:^(id c) { (void)c; __atomic_add_fetch(&compFired, 1, __ATOMIC_RELAXED); }];
+        [emptyWithHandlers commit];
+        [emptyWithHandlers waitUntilCompleted];
+        assert([emptyWithHandlers status] == MTLCommandBufferStatusCompleted);
+        assert(schedFired == 1 && compFired == 1);
+        assert(gMock.commitCount == c0);
+        assert(gMock.waitQueueCount == w0);
+
+        /* 6c. Non-empty CB + async BAR4 completion spin wakeup (0 WAIT_QUEUE RPCs) + timing + status! */
+        KidoMTLCommandBuffer *workCB = (KidoMTLCommandBuffer *)[llq commandBuffer];
+        KidoMTLComputeCommandEncoder *wenc = (KidoMTLComputeCommandEncoder *)[workCB computeCommandEncoder];
+        [wenc endEncoding];
+        [workCB commit];
+        assert(gMock.commitCount == c0 + 1);
+        uint64_t workSeq = gMock.nextSeq;
+
+        /* Unwaited status is Scheduled before host updates BAR4, then Completed with 0 WAIT_QUEUE RPCs! */
+        assert([workCB status] == MTLCommandBufferStatusScheduled);
+        AsyncCompCtx actx = {
+            .slot = llSlot,
+            .targetSeq = workSeq,
+            .gpuStartNs = 1000000000ULL,
+            .gpuEndNs   = 1000500000ULL,
+            .ready = 0,
+            .go = 0,
+        };
+        pthread_t cth;
+        assert(pthread_create(&cth, NULL, asyncCompleteThread, &actx) == 0);
+        while (!__atomic_load_n(&actx.ready, __ATOMIC_ACQUIRE)) {}
+        __atomic_store_n(&actx.go, 1, __ATOMIC_RELEASE);
+        [workCB waitUntilCompleted];
+        pthread_join(cth, NULL);
+        assert([workCB status] == MTLCommandBufferStatusCompleted);
+        assert(gMock.waitQueueCount == w0); /* Zero WAIT_QUEUE RPCs! */
+        assert([workCB GPUStartTime] == 1.0);
+        assert([workCB GPUEndTime] > 1.0004 && [workCB GPUEndTime] < 1.0006);
+
+        /* 6d. MLX pattern: empty sync CB after already-completed work completes with 0 COMMIT & 0 WAIT_QUEUE RPCs! */
+        KidoMTLCommandBuffer *mlxSync = (KidoMTLCommandBuffer *)[llq commandBuffer];
+        [mlxSync commit];
+        assert([mlxSync status] == MTLCommandBufferStatusCompleted);
+        [mlxSync waitUntilCompleted];
+        assert(gMock.commitCount == c0 + 1);
+        assert(gMock.waitQueueCount == w0);
+
+        /* 6e. Unwaited status poll transitions Scheduled -> Completed directly from BAR4 with 0 WAIT_QUEUE RPCs! */
+        KidoMTLCommandBuffer *pollCB = (KidoMTLCommandBuffer *)[llq commandBuffer];
+        KidoMTLComputeCommandEncoder *penc = (KidoMTLComputeCommandEncoder *)[pollCB computeCommandEncoder];
+        [penc endEncoding];
+        [pollCB commit];
+        uint64_t pollSeq = gMock.nextSeq;
+        assert([pollCB status] == MTLCommandBufferStatusScheduled);
+        __atomic_store_n(&llSlot->completed_seq, pollSeq, __ATOMIC_RELEASE);
+        assert([pollCB status] == MTLCommandBufferStatusCompleted);
+        [pollCB waitUntilCompleted];
+        assert(gMock.waitQueueCount == w0);
+
+        /* 6f. BAR4 GPU error triggers WAIT_QUEUE fallback to recover exact NSError message! */
+        KidoMTLCommandBuffer *errCB = (KidoMTLCommandBuffer *)[llq commandBuffer];
+        KidoMTLComputeCommandEncoder *eenc = (KidoMTLComputeCommandEncoder *)[errCB computeCommandEncoder];
+        [eenc endEncoding];
+        [errCB commit];
+        uint64_t errSeq = gMock.nextSeq;
+        gMock.failWaitWithGpuError = YES;
+        __atomic_store_n(&llSlot->error_seq, errSeq, __ATOMIC_RELAXED);
+        __atomic_store_n(&llSlot->last_error, KMTL_ERR_GPU, __ATOMIC_RELAXED);
+        __atomic_store_n(&llSlot->completed_seq, errSeq, __ATOMIC_RELEASE);
+        [errCB waitUntilCompleted];
+        assert([errCB status] == MTLCommandBufferStatusError);
+        assert([errCB error] != nil);
+        assert(gMock.waitQueueCount == w0 + 1);
+        gMock.failWaitWithGpuError = NO;
+
+        /* 6g. Legacy queue without KMTL_FEAT_COMPLETION_PAGE cleanly falls back to WAIT_QUEUE! */
+        KidoMTLCommandQueue *legacyQ = (KidoMTLCommandQueue *)[computeDev newCommandQueue];
+        KidoMTLCommandBuffer *legacyCB = (KidoMTLCommandBuffer *)[legacyQ commandBuffer];
+        KidoMTLComputeCommandEncoder *lenc = (KidoMTLComputeCommandEncoder *)[legacyCB computeCommandEncoder];
+        [lenc endEncoding];
+        uint32_t wl0 = gMock.waitQueueCount;
+        [legacyCB commit];
+        [legacyCB waitUntilCompleted];
+        assert([legacyCB status] == MTLCommandBufferStatusCompleted);
+        assert(gMock.waitQueueCount == wl0 + 1);
+        [legacyQ release];
+
+        /* 6h. MLX pattern: empty CB with encodeSignalEvent elides host COMMIT RPC and signals cleanly! */
+        KidoMTLCommandQueue *evQ = (KidoMTLCommandQueue *)[gfxDev newCommandQueue];
+        assert(evQ != nil);
+        uint32_t evSlotIdx = gMock.nextCompSlot - 1;
+        struct kmtl_queue_completion *evSlot = &gMock.compPage[evSlotIdx];
+        KidoMTLSharedEvent *shEv = (KidoMTLSharedEvent *)[gfxDev newSharedEvent];
+        assert(shEv != nil);
+        uint32_t cEv0 = gMock.commitCount;
+        uint32_t wEv0 = gMock.waitQueueCount;
+        /* First: signal event on idle queue -> 0 COMMIT RPCs, 0 WAIT_QUEUE RPCs! */
+        KidoMTLCommandBuffer *sigIdleCB = (KidoMTLCommandBuffer *)[evQ commandBuffer];
+        [sigIdleCB encodeSignalEvent:shEv value:1];
+        [sigIdleCB commit];
+        [sigIdleCB waitUntilCompleted];
+        assert(gMock.commitCount == cEv0);
+        assert(gMock.waitQueueCount == wEv0);
+        assert([shEv signaledValue] == 1);
+        assert([sigIdleCB status] == MTLCommandBufferStatusCompleted);
+
+        /* Second: real work CB followed by empty encodeSignalEvent CB -> only 1 COMMIT RPC total! */
+        KidoMTLCommandBuffer *workEvCB = (KidoMTLCommandBuffer *)[evQ commandBuffer];
+        KidoMTLComputeCommandEncoder *evWenc = (KidoMTLComputeCommandEncoder *)[workEvCB computeCommandEncoder];
+        [evWenc endEncoding];
+        [workEvCB commit];
+        uint64_t workEvSeq = gMock.nextSeq;
+        assert(gMock.commitCount == cEv0 + 1);
+
+        KidoMTLCommandBuffer *sigAfterCB = (KidoMTLCommandBuffer *)[evQ commandBuffer];
+        [sigAfterCB encodeSignalEvent:shEv value:2];
+        [sigAfterCB commit];
+        assert(gMock.commitCount == cEv0 + 1); /* Elided empty signal-only CB! */
+        __atomic_store_n(&evSlot->completed_seq, workEvSeq, __ATOMIC_RELEASE);
+        [sigAfterCB waitUntilCompleted];
+        assert(gMock.commitCount == cEv0 + 1);
+        assert(gMock.waitQueueCount == wEv0);
+        assert([shEv signaledValue] == 2);
+        assert([sigAfterCB status] == MTLCommandBufferStatusCompleted);
+        [shEv release];
+        [evQ release];
+
+        [llq release];
 
         [gq release];
         [indBuf release];

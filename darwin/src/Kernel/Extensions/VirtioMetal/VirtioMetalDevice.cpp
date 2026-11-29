@@ -6,6 +6,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <libkern/OSByteOrder.h>
+#include <sys/systm.h>
 
 #define super IOAccelerator
 OSDefineMetaClassAndStructors(IOAccelerator, IOService)
@@ -18,12 +19,18 @@ enum {
     kSlotBytes        = 4096,
     kReqOff           = 0,
     kRespOff          = 64,
-    kTableOff         = 128,
+    kInlineInOff      = 128,
+    kInlineInBytes    = VirtioMetalDevice::kMaxInlineInBytes,
+    kInlineOutOff     = kInlineInOff + kInlineInBytes,
+    kInlineOutBytes   = VirtioMetalDevice::kMaxInlineOutBytes,
+    kTableOff         = kInlineOutOff + kInlineOutBytes,
     kTableBytes       = kSlotBytes - kTableOff,
     kInlineTableDescs = kTableBytes / sizeof(VRingDesc),
     kRpcTimeoutMs     = 60000,
     kWaitSliceMs      = 50,
-    kSpinUs           = 50,
+    kSpinUs           = 60,
+    kSlowSpinUs       = 10,
+    kAvailNoInterrupt = 1,
     kMaxSegBytes      = 0x40000000u,
     kMaxWiredBytes    = 512u * 1024u * 1024u,
 };
@@ -31,9 +38,13 @@ enum {
 struct VirtioMetalSlot {
     struct kmtl_req_hdr *req;
     struct kmtl_resp_hdr *resp;
+    uint8_t *inlineIn;
+    uint8_t *inlineOut;
     VRingDesc *table;
     uint64_t reqPhys;
     uint64_t respPhys;
+    uint64_t inlineInPhys;
+    uint64_t inlineOutPhys;
     uint64_t tablePhys;
     VirtioMetalSlot *next;
     uint32_t usedLen;
@@ -434,14 +445,18 @@ VirtioMetalDevice::setupSlots()
         if (!phys || segLen < kSlotBytes)
             return false;
         uint8_t *va = base + (size_t)i * kSlotBytes;
-        slot->req       = (struct kmtl_req_hdr *)(va + kReqOff);
-        slot->resp      = (struct kmtl_resp_hdr *)(va + kRespOff);
-        slot->table     = (VRingDesc *)(va + kTableOff);
-        slot->reqPhys   = phys + kReqOff;
-        slot->respPhys  = phys + kRespOff;
-        slot->tablePhys = phys + kTableOff;
-        slot->next      = fFreeSlots;
-        fFreeSlots      = slot;
+        slot->req           = (struct kmtl_req_hdr *)(va + kReqOff);
+        slot->resp          = (struct kmtl_resp_hdr *)(va + kRespOff);
+        slot->inlineIn      = va + kInlineInOff;
+        slot->inlineOut     = va + kInlineOutOff;
+        slot->table         = (VRingDesc *)(va + kTableOff);
+        slot->reqPhys       = phys + kReqOff;
+        slot->respPhys      = phys + kRespOff;
+        slot->inlineInPhys  = phys + kInlineInOff;
+        slot->inlineOutPhys = phys + kInlineOutOff;
+        slot->tablePhys     = phys + kTableOff;
+        slot->next          = fFreeSlots;
+        fFreeSlots          = slot;
     }
     return true;
 }
@@ -521,6 +536,23 @@ VirtioMetalDevice::drainLocked()
 }
 
 void
+VirtioMetalDevice::updateIrqMaskLocked()
+{
+    if (!fCmdQueue.avail || fDead)
+        return;
+    volatile VRingAvailHdr *availHdr = (volatile VRingAvailHdr *)fCmdQueue.avail;
+    uint16_t want = (fSpinners > 0 && fSleepers == 0) ? kAvailNoInterrupt : 0u;
+    if (__atomic_load_n(&availHdr->flags, __ATOMIC_RELAXED) != want) {
+        __atomic_store_n(&availHdr->flags, want, __ATOMIC_RELEASE);
+        if (want == 0u) {
+            /* Full memory barrier before checking used->idx so no reply can be missed. */
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            drainLocked();
+        }
+    }
+}
+
+void
 VirtioMetalDevice::failLocked(bool broken)
 {
     if (fDead)
@@ -528,6 +560,10 @@ VirtioMetalDevice::failLocked(bool broken)
     if (broken)
         IOLog("VirtioMetal: device error or timeout, failing device\n");
     __atomic_store_n(&fDead, true, __ATOMIC_RELEASE);
+    if (fCmdQueue.avail) {
+        volatile VRingAvailHdr *availHdr = (volatile VRingAvailHdr *)fCmdQueue.avail;
+        __atomic_store_n(&availHdr->flags, (uint16_t)0u, __ATOMIC_RELEASE);
+    }
     if (fInterruptSource)
         fInterruptSource->disable();
     fQuiesced = fTransport.quiesce();
@@ -586,11 +622,21 @@ VirtioMetalDevice::takeSlotLocked()
 {
     while (!fFreeSlots && !fDead) {
         fSlotWaiters++;
+        fSleepers++;
+        updateIrqMaskLocked();
+        if (fFreeSlots || fDead) {
+            fSleepers--;
+            fSlotWaiters--;
+            updateIrqMaskLocked();
+            break;
+        }
         AbsoluteTime slice;
         clock_interval_to_deadline(kWaitSliceMs, kMillisecondScale, &slice);
         if (IOLockSleepDeadline(fLock, &fFreeSlots, slice, THREAD_UNINT) == THREAD_TIMED_OUT)
             drainLocked();
+        fSleepers--;
         fSlotWaiters--;
+        updateIrqMaskLocked();
     }
     if (fDead || !fFreeSlots)
         return NULL;
@@ -691,20 +737,45 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
                              IOMemoryDescriptor *outDesc, uint32_t outCap,
                              bool *outDmaActive)
 {
+    return submitRPCInline(req, 0, inLen, inDesc, resp, 0, outCap, outDesc, outDmaActive);
+}
+
+IOReturn
+VirtioMetalDevice::submitRPCInline(const struct kmtl_req_hdr *req,
+                                   uint64_t inUserPtr, uint32_t inLen,
+                                   IOMemoryDescriptor *inDesc,
+                                   struct kmtl_resp_hdr *resp,
+                                   uint64_t outUserPtr, uint32_t outCap,
+                                   IOMemoryDescriptor *outDesc,
+                                   bool *outDmaActive)
+{
     if (outDmaActive)
         *outDmaActive = false;
     if (!req || !resp)
         return kIOReturnBadArgument;
-    if ((inLen > 0 && !inDesc) || (outCap > 0 && !outDesc))
+
+    bool useInlineIn = (inLen > 0 && !inDesc);
+    bool useInlineOut = (outCap > 0 && !outDesc);
+    if (useInlineIn && (inUserPtr == 0 || inLen > kInlineInBytes))
+        return kIOReturnBadArgument;
+    if (useInlineOut && (outUserPtr == 0 || outCap > kInlineOutBytes))
         return kIOReturnBadArgument;
     if (__atomic_load_n(&fDead, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
 
     unsigned inSegs = 0, outSegs = 0;
-    if (inLen > 0 && !countSegments(inDesc, inLen, &inSegs))
-        return kIOReturnVMError;
-    if (outCap > 0 && !countSegments(outDesc, outCap, &outSegs))
-        return kIOReturnVMError;
+    if (inLen > 0) {
+        if (useInlineIn)
+            inSegs = 1;
+        else if (!countSegments(inDesc, inLen, &inSegs))
+            return kIOReturnVMError;
+    }
+    if (outCap > 0) {
+        if (useInlineOut)
+            outSegs = 1;
+        else if (!countSegments(outDesc, outCap, &outSegs))
+            return kIOReturnVMError;
+    }
 
     unsigned totalDescs = 2 + inSegs + outSegs;
     bool useIndirect = fIndirect && totalDescs > 1;
@@ -738,15 +809,29 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
 
     VirtIOChainEntry directChain[kCmdQueueMaxSize];
 
+    /* Acquire exclusive ownership of a DMA slot, then build descriptors and copyin outside fLock. */
     IOLockLock(fLock);
     VirtioMetalSlot *slot = takeSlotLocked();
+    IOLockUnlock(fLock);
     if (!slot) {
-        IOLockUnlock(fLock);
         if (dynTableMem) {
             dynTableMem->complete(kIODirectionOut);
             dynTableMem->release();
         }
         return kIOReturnNotReady;
+    }
+
+    if (useInlineIn) {
+        if (copyin((user_addr_t)inUserPtr, slot->inlineIn, (size_t)inLen) != 0) {
+            IOLockLock(fLock);
+            putSlotLocked(slot);
+            IOLockUnlock(fLock);
+            if (dynTableMem) {
+                dynTableMem->complete(kIODirectionOut);
+                dynTableMem->release();
+            }
+            return kIOReturnVMError;
+        }
     }
 
     *slot->req = *req;
@@ -765,8 +850,17 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
         tbl[idx].next  = (uint16_t)(idx + 1);
         idx++;
 
-        if (inLen > 0)
-            built = fillIndirectSegments(tbl, &idx, totalDescs, inDesc, inLen, false);
+        if (inLen > 0) {
+            if (useInlineIn) {
+                tbl[idx].addr  = slot->inlineInPhys;
+                tbl[idx].len   = inLen;
+                tbl[idx].flags = VRING_DESC_F_NEXT;
+                tbl[idx].next  = (uint16_t)(idx + 1);
+                idx++;
+            } else {
+                built = fillIndirectSegments(tbl, &idx, totalDescs, inDesc, inLen, false);
+            }
+        }
 
         if (built && idx < totalDescs) {
             tbl[idx].addr  = slot->respPhys;
@@ -778,8 +872,17 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
             built = false;
         }
 
-        if (built && outCap > 0)
-            built = fillIndirectSegments(tbl, &idx, totalDescs, outDesc, outCap, true);
+        if (built && outCap > 0) {
+            if (useInlineOut) {
+                tbl[idx].addr  = slot->inlineOutPhys;
+                tbl[idx].len   = outCap;
+                tbl[idx].flags = VRING_DESC_F_WRITE;
+                tbl[idx].next  = (uint16_t)(idx + 1);
+                idx++;
+            } else {
+                built = fillIndirectSegments(tbl, &idx, totalDescs, outDesc, outCap, true);
+            }
+        }
 
         if (built && idx != totalDescs)
             built = false;
@@ -788,19 +891,28 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
     } else {
         unsigned idx = 0;
         directChain[idx++] = { slot->reqPhys, sizeof(struct kmtl_req_hdr), false, false };
-        if (inLen > 0)
-            built = fillDirectSegments(directChain, &idx, kCmdQueueMaxSize, inDesc, inLen, false);
+        if (inLen > 0) {
+            if (useInlineIn)
+                directChain[idx++] = { slot->inlineInPhys, inLen, false, false };
+            else
+                built = fillDirectSegments(directChain, &idx, kCmdQueueMaxSize, inDesc, inLen, false);
+        }
         if (built && idx < kCmdQueueMaxSize)
             directChain[idx++] = { slot->respPhys, sizeof(struct kmtl_resp_hdr), true, false };
         else
             built = false;
-        if (built && outCap > 0)
-            built = fillDirectSegments(directChain, &idx, kCmdQueueMaxSize, outDesc, outCap, true);
+        if (built && outCap > 0) {
+            if (useInlineOut)
+                directChain[idx++] = { slot->inlineOutPhys, outCap, true, false };
+            else
+                built = fillDirectSegments(directChain, &idx, kCmdQueueMaxSize, outDesc, outCap, true);
+        }
         if (built && idx != totalDescs)
             built = false;
     }
 
     if (!built) {
+        IOLockLock(fLock);
         putSlotLocked(slot);
         IOLockUnlock(fLock);
         if (dynTableMem) {
@@ -810,6 +922,7 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
         return kIOReturnVMError;
     }
 
+    IOLockLock(fLock);
     int head = -1;
     while (!fDead) {
         head = useIndirect
@@ -817,13 +930,21 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
             : fTransport.addDescChainFree(&fCmdQueue, directChain, totalDescs);
         if (head >= 0) {
             fInFlight[head] = slot;
+            fSpinners++;
+            updateIrqMaskLocked();
             fTransport.notify(&fCmdQueue);
             break;
         }
-        AbsoluteTime slice;
-        clock_interval_to_deadline(kWaitSliceMs, kMillisecondScale, &slice);
-        if (IOLockSleepDeadline(fLock, &fCmdQueue, slice, THREAD_UNINT) == THREAD_TIMED_OUT)
-            drainLocked();
+        fSleepers++;
+        updateIrqMaskLocked();
+        if (!fDead && fCmdQueue.numFree < (useIndirect ? 1u : totalDescs)) {
+            AbsoluteTime slice;
+            clock_interval_to_deadline(kWaitSliceMs, kMillisecondScale, &slice);
+            if (IOLockSleepDeadline(fLock, &fCmdQueue, slice, THREAD_UNINT) == THREAD_TIMED_OUT)
+                drainLocked();
+        }
+        fSleepers--;
+        updateIrqMaskLocked();
     }
 
     if (head < 0) {
@@ -836,21 +957,44 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
         return kIOReturnNotReady;
     }
 
-    /* Short busy-spin before blocking for low-latency RPCs. */
-    uint64_t spinLimit = 0;
-    nanoseconds_to_absolutetime((uint64_t)kSpinUs * 1000ULL, &spinLimit);
-    spinLimit += mach_absolute_time();
+    /*
+     * Short bounded lockless poll before falling back to IRQ-driven IOLockSleepDeadline.
+     * Re-enters the spin budget if a concurrent caller's completion arrived first so fast
+     * RPCs under multi-threaded load still avoid GIC SPI interrupt + scheduler wakeup.
+     */
+    uint32_t spinUs = (req->opcode == KMTL_OP_WAIT_QUEUE ||
+                       req->opcode == KMTL_OP_CREATE_LIBRARY_SOURCE ||
+                       req->opcode == KMTL_OP_CREATE_LIBRARY_DATA)
+                          ? kSlowSpinUs
+                          : kSpinUs;
+    uint64_t spinDelta = 0;
+    nanoseconds_to_absolutetime((uint64_t)spinUs * 1000ULL, &spinDelta);
+    AbsoluteTime spinStart = 0;
+    clock_get_uptime(&spinStart);
+    AbsoluteTime spinLimit = spinStart + spinDelta;
     volatile VRingUsedHdr *usedHdr = (volatile VRingUsedHdr *)fCmdQueue.used;
-    IOLockUnlock(fLock);
-    while (!__atomic_load_n(&slot->replied, __ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&fDead, __ATOMIC_RELAXED) &&
-           mach_absolute_time() < spinLimit) {
-        if (usedHdr->idx != __atomic_load_n(&fCmdQueue.lastUsedIdx, __ATOMIC_RELAXED))
+
+    while (!__atomic_load_n(&slot->replied, __ATOMIC_ACQUIRE) && !fDead) {
+        AbsoluteTime now = 0;
+        clock_get_uptime(&now);
+        if (now >= spinLimit)
             break;
-        __builtin_arm_yield();
+        IOLockUnlock(fLock);
+        while (!__atomic_load_n(&slot->replied, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&fDead, __ATOMIC_RELAXED)) {
+            if (__atomic_load_n(&usedHdr->idx, __ATOMIC_ACQUIRE) !=
+                __atomic_load_n(&fCmdQueue.lastUsedIdx, __ATOMIC_RELAXED))
+                break;
+            clock_get_uptime(&now);
+            if (now >= spinLimit)
+                break;
+            asm volatile("yield" ::: "memory");
+        }
+        IOLockLock(fLock);
+        drainLocked();
     }
-    IOLockLock(fLock);
-    drainLocked();
+    fSpinners--;
+    updateIrqMaskLocked();
 
     /*
      * Long-running GPU waits/compiles are bounded by the host GPU watchdog and client teardown,
@@ -870,42 +1014,62 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
         clock_interval_to_deadline(kRpcTimeoutMs, kMillisecondScale, &deadline);
 
     IOReturn ret = kIOReturnIOError;
-    while (!__atomic_load_n(&slot->replied, __ATOMIC_ACQUIRE) && !fDead) {
-        if (allowDeviceTimeout) {
-            AbsoluteTime now;
-            clock_get_uptime(&now);
-            if (now >= deadline) {
-                IOLog("VirtioMetal: opcode %u client %u timed out after %u ms\n",
-                      req->opcode, req->client_id, kRpcTimeoutMs);
-                failLocked(true);
-                ret = kIOReturnTimeout;
-                break;
+    if (!__atomic_load_n(&slot->replied, __ATOMIC_ACQUIRE) && !fDead) {
+        fSleepers++;
+        updateIrqMaskLocked();
+        while (!__atomic_load_n(&slot->replied, __ATOMIC_ACQUIRE) && !fDead) {
+            if (allowDeviceTimeout) {
+                AbsoluteTime now;
+                clock_get_uptime(&now);
+                if (now >= deadline) {
+                    IOLog("VirtioMetal: opcode %u client %u timed out after %u ms\n",
+                          req->opcode, req->client_id, kRpcTimeoutMs);
+                    failLocked(true);
+                    ret = kIOReturnTimeout;
+                    break;
+                }
+            }
+            AbsoluteTime slice;
+            clock_interval_to_deadline(kWaitSliceMs, kMillisecondScale, &slice);
+            if (allowDeviceTimeout && slice > deadline)
+                slice = deadline;
+            uint16_t seen = fCmdQueue.lastUsedIdx;
+            if (IOLockSleepDeadline(fLock, slot, slice, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                drainLocked();
+                if (fUseInterrupts && seen != fCmdQueue.lastUsedIdx && !fLostInterrupt) {
+                    fLostInterrupt = true;
+                    IOLog("VirtioMetal: completion arrived without interrupt, draining on timeout\n");
+                }
             }
         }
-        AbsoluteTime slice;
-        clock_interval_to_deadline(kWaitSliceMs, kMillisecondScale, &slice);
-        if (allowDeviceTimeout && slice > deadline)
-            slice = deadline;
-        uint16_t seen = fCmdQueue.lastUsedIdx;
-        if (IOLockSleepDeadline(fLock, slot, slice, THREAD_UNINT) == THREAD_TIMED_OUT) {
-            drainLocked();
-            if (fUseInterrupts && seen != fCmdQueue.lastUsedIdx && !fLostInterrupt) {
-                fLostInterrupt = true;
-                IOLog("VirtioMetal: completion arrived without interrupt, draining on timeout\n");
-            }
-        }
+        fSleepers--;
+        updateIrqMaskLocked();
     }
 
     bool dmaActive = false;
+    bool needInlineCopyOut = false;
+    uint32_t copyOutLen = 0;
     if (__atomic_load_n(&slot->replied, __ATOMIC_ACQUIRE)) {
         if (slot->usedLen < sizeof(struct kmtl_resp_hdr)) {
             IOLog("VirtioMetal: short reply (%u bytes) for opcode %u\n", slot->usedLen, req->opcode);
             ret = kIOReturnIOError;
+            putSlotLocked(slot);
         } else {
             *resp = *slot->resp;
             ret = kIOReturnSuccess;
+            if (useInlineOut && resp->extra_len > 0) {
+                uint32_t availExtra = slot->usedLen - (uint32_t)sizeof(struct kmtl_resp_hdr);
+                copyOutLen = resp->extra_len;
+                if (copyOutLen > outCap)
+                    copyOutLen = outCap;
+                if (copyOutLen > availExtra)
+                    copyOutLen = availExtra;
+                if (copyOutLen > 0)
+                    needInlineCopyOut = true;
+            }
+            if (!needInlineCopyOut)
+                putSlotLocked(slot);
         }
-        putSlotLocked(slot);
     } else if (fQuiesced) {
         putSlotLocked(slot);
     } else {
@@ -914,6 +1078,14 @@ VirtioMetalDevice::submitRPC(const struct kmtl_req_hdr *req,
     }
 
     IOLockUnlock(fLock);
+
+    if (needInlineCopyOut) {
+        if (copyout(slot->inlineOut, (user_addr_t)outUserPtr, (size_t)copyOutLen) != 0)
+            ret = kIOReturnVMError;
+        IOLockLock(fLock);
+        putSlotLocked(slot);
+        IOLockUnlock(fLock);
+    }
 
     if (outDmaActive)
         *outDmaActive = dmaActive;

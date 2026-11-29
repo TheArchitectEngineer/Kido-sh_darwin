@@ -157,6 +157,8 @@ VirtioMetalUserClient::closeClient()
     VirtioMetalBufferEntry *oldBufs = NULL;
     uint32_t oldCount = 0;
     uint32_t oldCap = 0;
+    IOMemoryMap *oldCompMap = NULL;
+    IOMemoryDescriptor *oldCompDesc = NULL;
     bool needCloseRpc = false;
     uint32_t clientId = 0;
     VirtioMetalDevice *dev = NULL;
@@ -175,6 +177,13 @@ VirtioMetalUserClient::closeClient()
         fBuffers = NULL;
         fBufferCount = 0;
         fBufferCap = 0;
+        oldCompMap = fCompMap;
+        oldCompDesc = fCompDesc;
+        fCompMap = NULL;
+        fCompDesc = NULL;
+        fCompShmOffset = 0;
+        fCompLen = 0;
+        fCompSlotCount = 0;
         needCloseRpc = fClientOpened;
         fClientOpened = false;
         clientId = fClientId;
@@ -183,6 +192,13 @@ VirtioMetalUserClient::closeClient()
             dev->retain();
     }
     IOLockUnlock(fLock);
+
+    if (oldCompMap) {
+        oldCompMap->unmap();
+        oldCompMap->release();
+    }
+    if (oldCompDesc)
+        oldCompDesc->release();
 
     if (oldBufs) {
         for (uint32_t i = 0; i < oldCount; i++) {
@@ -348,6 +364,8 @@ VirtioMetalUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
         return handleOpenSlot(args);
     case KMTL_UC_SELECTOR_WAIT_TOPOLOGY:
         return handleWaitTopology(args);
+    case KMTL_UC_SELECTOR_MAP_COMPLETION:
+        return handleMapCompletion(args);
     default:
         return kIOReturnUnsupported;
     }
@@ -462,6 +480,143 @@ VirtioMetalUserClient::handleWaitTopology(IOExternalMethodArguments *args)
     args->scalarOutput[1] = (uint64_t)activeCount;
     args->scalarOutputCount = 2;
     return ret;
+}
+
+IOReturn
+VirtioMetalUserClient::handleMapCompletion(IOExternalMethodArguments *args)
+{
+    if (!fLock || !fBufLifecycleLock || current_task() != fTask)
+        return kIOReturnNotPermitted;
+    if (fOpenType == KMTL_UC_TYPE_CONTROL)
+        return kIOReturnNotPermitted;
+    if (!args || !args->scalarOutput || args->scalarOutputCount < 2)
+        return kIOReturnBadArgument;
+
+    IOLockLock(fBufLifecycleLock);
+    IOLockLock(fLock);
+    if (fClosed || !fDevice || !fClientOpened) {
+        IOLockUnlock(fLock);
+        IOLockUnlock(fBufLifecycleLock);
+        return kIOReturnNotOpen;
+    }
+    if (fCompMap) {
+        args->scalarOutput[0] = (uint64_t)fCompMap->getAddress();
+        args->scalarOutput[1] = (uint64_t)fCompMap->getSize();
+        if (args->scalarOutputCount >= 3) {
+            args->scalarOutput[2] = (uint64_t)fCompSlotCount;
+            args->scalarOutputCount = 3;
+        } else {
+            args->scalarOutputCount = 2;
+        }
+        IOLockUnlock(fLock);
+        IOLockUnlock(fBufLifecycleLock);
+        return kIOReturnSuccess;
+    }
+    VirtioMetalDevice *dev = fDevice;
+    uint32_t clientId = fClientId;
+    dev->retain();
+    IOLockUnlock(fLock);
+
+    uint64_t shmPhys = dev->shmPhys();
+    uint64_t shmLen = dev->shmLength();
+    if (shmPhys == 0 || shmLen == 0) {
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return kIOReturnUnsupported;
+    }
+
+    struct kmtl_req_hdr req = {};
+    struct kmtl_resp_hdr resp = {};
+    req.magic     = KMTL_MAGIC;
+    req.version   = KMTL_PROTO_VERSION;
+    req.opcode    = KMTL_OP_GET_COMPLETION_PAGE;
+    req.client_id = clientId;
+
+    IOReturn ret = dev->submitRPC(&req, NULL, 0, &resp, NULL, 0);
+    if (ret != kIOReturnSuccess) {
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return ret;
+    }
+    if (resp.status == KMTL_ERR_UNSUPP) {
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return kIOReturnUnsupported;
+    }
+    if (resp.status != KMTL_OK) {
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return (resp.status == KMTL_ERR_DEV_REMOVED) ? kIOReturnNotAttached : kIOReturnIOError;
+    }
+
+    uint64_t shmOffset = resp.arg0;
+    uint64_t alignedLen = resp.arg1;
+    uint32_t maxByLen = (uint32_t)(alignedLen / sizeof(struct kmtl_queue_completion));
+    uint32_t slotCount = (resp.handle > 0 && resp.handle <= maxByLen)
+        ? (uint32_t)resp.handle
+        : maxByLen;
+    if (slotCount > KMTL_MAX_COMPLETION_SLOTS)
+        slotCount = KMTL_MAX_COMPLETION_SLOTS;
+
+    bool valid = (alignedLen >= sizeof(struct kmtl_queue_completion) &&
+                  slotCount > 0 &&
+                  ((shmPhys + shmOffset) & PAGE_MASK) == 0 &&
+                  (alignedLen & PAGE_MASK) == 0 &&
+                  shmOffset <= shmLen &&
+                  alignedLen <= shmLen - shmOffset);
+    if (!valid) {
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return kIOReturnBadArgument;
+    }
+
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)(shmPhys + shmOffset),
+        (IOByteCount)alignedLen,
+        kIODirectionIn);
+    if (!desc) {
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return kIOReturnNoMemory;
+    }
+
+    /* Map read-only cacheable so guest userspace can never corrupt completion state. */
+    IOMemoryMap *map = desc->createMappingInTask(
+        fTask, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+    if (!map) {
+        desc->release();
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return kIOReturnVMError;
+    }
+
+    IOLockLock(fLock);
+    if (fClosed) {
+        IOLockUnlock(fLock);
+        map->unmap();
+        map->release();
+        desc->release();
+        IOLockUnlock(fBufLifecycleLock);
+        dev->release();
+        return kIOReturnNotOpen;
+    }
+    fCompDesc = desc;
+    fCompMap = map;
+    fCompShmOffset = shmOffset;
+    fCompLen = alignedLen;
+    fCompSlotCount = slotCount;
+    args->scalarOutput[0] = (uint64_t)map->getAddress();
+    args->scalarOutput[1] = (uint64_t)map->getSize();
+    if (args->scalarOutputCount >= 3) {
+        args->scalarOutput[2] = (uint64_t)slotCount;
+        args->scalarOutputCount = 3;
+    } else {
+        args->scalarOutputCount = 2;
+    }
+    IOLockUnlock(fLock);
+    IOLockUnlock(fBufLifecycleLock);
+    dev->release();
+    return kIOReturnSuccess;
 }
 
 IOReturn
@@ -664,7 +819,10 @@ VirtioMetalUserClient::handleRPC(IOExternalMethodArguments *args)
     call.req.version   = KMTL_PROTO_VERSION;
     call.req.client_id = clientId;
 
-    uint64_t wiredQuota = (uint64_t)call.in_len + (uint64_t)call.out_cap;
+    bool inlineIn = (call.in_len > 0 && call.in_len <= VirtioMetalDevice::kMaxInlineInBytes);
+    bool inlineOut = (call.out_cap > 0 && call.out_cap <= VirtioMetalDevice::kMaxInlineOutBytes);
+    uint64_t wiredQuota = (inlineIn ? 0ULL : (uint64_t)call.in_len) +
+                          (inlineOut ? 0ULL : (uint64_t)call.out_cap);
     bool reservedWired = false;
     IOMemoryDescriptor *inDesc = NULL;
     IOMemoryDescriptor *outDesc = NULL;
@@ -705,7 +863,7 @@ VirtioMetalUserClient::handleRPC(IOExternalMethodArguments *args)
         reservedWired = true;
     }
 
-    if (call.in_len > 0) {
+    if (call.in_len > 0 && !inlineIn) {
         inDesc = IOMemoryDescriptor::withAddressRange(call.in_ptr, call.in_len, kIODirectionOut, current_task());
         if (!inDesc) {
             ret = kIOReturnVMError;
@@ -718,7 +876,7 @@ VirtioMetalUserClient::handleRPC(IOExternalMethodArguments *args)
         inPrepared = true;
     }
 
-    if (call.out_cap > 0) {
+    if (call.out_cap > 0 && !inlineOut) {
         outDesc = IOMemoryDescriptor::withAddressRange(call.out_ptr, call.out_cap, kIODirectionIn, current_task());
         if (!outDesc) {
             ret = kIOReturnVMError;
@@ -731,7 +889,11 @@ VirtioMetalUserClient::handleRPC(IOExternalMethodArguments *args)
         outPrepared = true;
     }
 
-    ret = dev->submitRPC(&call.req, inDesc, call.in_len, &resp, outDesc, call.out_cap, &dmaActive);
+    ret = dev->submitRPCInline(&call.req,
+                               inlineIn ? call.in_ptr : 0ULL, call.in_len, inDesc,
+                               &resp,
+                               inlineOut ? call.out_ptr : 0ULL, call.out_cap, outDesc,
+                               &dmaActive);
     if (ret != kIOReturnSuccess)
         goto cleanup;
 
