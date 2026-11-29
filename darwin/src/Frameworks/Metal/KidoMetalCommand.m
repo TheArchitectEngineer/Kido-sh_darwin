@@ -565,6 +565,21 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 - (void)dealloc { [event release]; [super dealloc]; }
 @end
 
+@interface KidoPresentOp : NSObject {
+@public
+    id drawable;
+    uint64_t surfaceHandle;
+    uint64_t drawableId;
+    uint32_t flags;
+    uint64_t targetTimeNs;
+    uint64_t minDurationNs;
+}
+@end
+
+@implementation KidoPresentOp
+- (void)dealloc { [drawable release]; [super dealloc]; }
+@end
+
 /* --- KidoMTLCommandBuffer --- */
 
 @implementation KidoMTLCommandBuffer
@@ -606,6 +621,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     pthread_mutex_destroy(&_lock);
     for (uint8_t i = 0; i < _inlineRetainedCount; i++)
         [_inlineRetained[i] release];
+    [_presentOps release];
     [_signalEvents release];
     [_eventSteps release];
     [_writeBackOps release];
@@ -650,7 +666,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     MTLCommandBufferStatus s = _status;
     if (s == MTLCommandBufferStatusScheduled && _submittedToHost && !_submitFailed &&
         !_asyncWaitStarted && _commitSeq > 0 &&
-        _scheduledCount == 0 && _completedCount == 0 &&
+        _scheduledCount == 0 && _completedCount == 0 && !_hasPresentedHandlers &&
         [_writeBackOps count] == 0 && [_signalEvents count] == 0) {
         MTLCommandBufferStatus pSt = MTLCommandBufferStatusScheduled;
         int32_t pErr = KMTL_OK;
@@ -780,18 +796,12 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     pthread_mutex_unlock(&_lock);
 }
 
-- (void)kidoAppendBytes:(const void *)bytes length:(size_t)len
+- (void)kidoAppendBytesLocked:(const void *)bytes length:(size_t)len
 {
-    if (len == 0)
+    if (len == 0 || _committed || _streamOverflow)
         return;
-    pthread_mutex_lock(&_lock);
-    if (_committed || _streamOverflow) {
-        pthread_mutex_unlock(&_lock);
-        return;
-    }
     if (len > KMTL_MAX_CMD_PAYLOAD || _streamLen > KMTL_MAX_CMD_PAYLOAD - len) {
         _streamOverflow = YES;
-        pthread_mutex_unlock(&_lock);
         return;
     }
     if (_streamLen + len > _streamCap) {
@@ -810,7 +820,6 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         }
         if (!nb) {
             _streamOverflow = YES;
-            pthread_mutex_unlock(&_lock);
             return;
         }
         _stream = nb;
@@ -818,6 +827,14 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     }
     memcpy(_stream + _streamLen, bytes, len);
     _streamLen += len;
+}
+
+- (void)kidoAppendBytes:(const void *)bytes length:(size_t)len
+{
+    if (len == 0)
+        return;
+    pthread_mutex_lock(&_lock);
+    [self kidoAppendBytesLocked:bytes length:len];
     pthread_mutex_unlock(&_lock);
 }
 
@@ -895,6 +912,26 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     if (_committed) {
         pthread_mutex_unlock(&_lock);
         return NO;
+    }
+    if (_presentOps && [_presentOps count] > 0) {
+        NSUInteger n = [_presentOps count];
+        for (NSUInteger i = 0; i < n; i++) {
+            KidoPresentOp *op = (KidoPresentOp *)[_presentOps objectAtIndex:i];
+            struct kmtl_cmd_present_drawable cmd;
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.hdr.op = KMTL_CMD_PRESENT_DRAWABLE;
+            cmd.hdr.size = (uint32_t)sizeof(cmd);
+            cmd.surface_handle = op->surfaceHandle;
+            cmd.drawable_id = op->drawableId;
+            cmd.flags = op->flags;
+            cmd.target_time_ns = op->targetTimeNs;
+            cmd.min_duration_ns = op->minDurationNs;
+            [self kidoAppendBytesLocked:&cmd length:sizeof(cmd)];
+            if ([op->drawable respondsToSelector:@selector(kidoHasPresentedHandlers)] &&
+                [(id<KidoMTLDrawableSPI>)op->drawable kidoHasPresentedHandlers]) {
+                _hasPresentedHandlers = YES;
+            }
+        }
     }
     _committed = YES;
     _enqueued = YES;
@@ -1024,6 +1061,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
     NSArray *wbList = nil;
     NSArray *sigList = nil;
+    NSArray *presList = nil;
     NSMutableArray *releaseRetained = nil;
     id inlineDrop[4];
     uint8_t inlineDropN = 0;
@@ -1037,6 +1075,8 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     _writeBackOps = nil;
     sigList = _signalEvents;
     _signalEvents = nil;
+    presList = _presentOps;
+    _presentOps = nil;
     pthread_mutex_unlock(&_lock);
 
     if (finalStatus == MTLCommandBufferStatusCompleted) {
@@ -1081,8 +1121,16 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
             KidoEventOp *op = (KidoEventOp *)[sigList objectAtIndex:i];
             op->event.signaledValue = op->value;
         }
+        NSUInteger presCount = [presList count];
+        for (NSUInteger i = 0; i < presCount; i++) {
+            KidoPresentOp *op = (KidoPresentOp *)[presList objectAtIndex:i];
+            if ([op->drawable respondsToSelector:@selector(kidoInvokePresentedHandlersWithTime:)]) {
+                [(id<KidoMTLDrawableSPI>)op->drawable kidoInvokePresentedHandlersWithTime:kernEnd];
+            }
+        }
     }
     [sigList release];
+    [presList release];
 
     for (size_t i = 0; i < schedN; i++) {
         schedList[i](self);
@@ -1595,7 +1643,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
             _retainedObjects = nil;
             __atomic_store_n(&_finalized, 1, __ATOMIC_RELEASE);
         }
-    } else if (completedNow && _scheduledCount == 0 && _completedCount == 0 &&
+    } else if (completedNow && _scheduledCount == 0 && _completedCount == 0 && !_hasPresentedHandlers &&
                [_writeBackOps count] == 0 && [_signalEvents count] == 0) {
         _kernelEndTime = KidoNowSeconds();
         _gpuStartTime = fastGpuStart;
@@ -1610,7 +1658,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         __atomic_store_n(&_finalized, 1, __ATOMIC_RELEASE);
     } else {
         __atomic_store_n(&_status, MTLCommandBufferStatusScheduled, __ATOMIC_RELEASE);
-        if (_scheduledCount > 0 || _completedCount > 0 ||
+        if (_scheduledCount > 0 || _completedCount > 0 || _hasPresentedHandlers ||
             [_writeBackOps count] > 0 || [_signalEvents count] > 0) {
             _asyncWaitStarted = YES;
             if (!_doneGroup)
@@ -1802,6 +1850,70 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         pthread_mutex_unlock(&_lock);
         [op release];
     }
+}
+
+- (void)kidoRecordPresentDrawable:(id)drawable
+                            flags:(uint32_t)flags
+                     targetTimeNs:(uint64_t)targetTimeNs
+                    minDurationNs:(uint64_t)minDurationNs
+{
+    if (!drawable || ![_device kidoSupportsDisplay])
+        return;
+    if (![drawable respondsToSelector:@selector(kidoSurfaceHandle)] ||
+        ![drawable respondsToSelector:@selector(kidoDrawableID)])
+        return;
+
+    id<KidoMTLDrawableSPI> spi = (id<KidoMTLDrawableSPI>)drawable;
+    uint64_t surfaceHandle = [spi kidoSurfaceHandle];
+    uint64_t drawableId = [spi kidoDrawableID];
+    if (surfaceHandle == 0 || drawableId == 0)
+        return;
+
+    if ([spi respondsToSelector:@selector(kidoMarkScheduledForPresent)]) {
+        if (![spi kidoMarkScheduledForPresent])
+            return;
+    }
+
+    KidoPresentOp *op = [[KidoPresentOp alloc] init];
+    op->drawable = [drawable retain];
+    op->surfaceHandle = surfaceHandle;
+    op->drawableId = drawableId;
+    op->flags = flags;
+    op->targetTimeNs = targetTimeNs;
+    op->minDurationNs = minDurationNs;
+
+    pthread_mutex_lock(&_lock);
+    if (!_committed) {
+        if (!_presentOps)
+            _presentOps = [[NSMutableArray alloc] init];
+        [_presentOps addObject:op];
+    }
+    pthread_mutex_unlock(&_lock);
+    [op release];
+    [self kidoRetainObject:drawable];
+}
+
+- (void)presentDrawable:(id)drawable
+{
+    [self kidoRecordPresentDrawable:drawable flags:0 targetTimeNs:0 minDurationNs:0];
+}
+
+- (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime
+{
+    uint64_t ns = (presentationTime > 0.0) ? (uint64_t)(presentationTime * 1e9) : 0;
+    [self kidoRecordPresentDrawable:drawable
+                              flags:KMTL_PRESENT_FLAG_AT_TIME
+                       targetTimeNs:ns
+                      minDurationNs:0];
+}
+
+- (void)presentDrawable:(id)drawable afterMinimumDuration:(CFTimeInterval)duration
+{
+    uint64_t ns = (duration > 0.0) ? (uint64_t)(duration * 1e9) : 0;
+    [self kidoRecordPresentDrawable:drawable
+                              flags:KMTL_PRESENT_FLAG_AFTER_MIN_DUR
+                       targetTimeNs:0
+                      minDurationNs:ns];
 }
 
 - (void)pushDebugGroup:(NSString *)string { (void)string; }

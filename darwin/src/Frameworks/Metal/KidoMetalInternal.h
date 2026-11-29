@@ -369,6 +369,27 @@ typedef void (^MTLNewRenderPipelineStateCompletionHandler)(id pso, NSError *erro
 typedef void (^MTLNewRenderPipelineStateReflectionCompletionHandler)(id pso, id reflection, NSError *error);
 typedef void (^MTLSharedEventNotificationBlock)(id event, uint64_t value);
 
+typedef double CFTimeInterval;
+@protocol MTLDrawable;
+typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable> drawable);
+
+@protocol MTLDrawable <NSObject>
+- (void)present;
+- (void)presentAtTime:(CFTimeInterval)presentationTime;
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration;
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block;
+@property (readonly) CFTimeInterval presentedTime;
+@property (readonly) NSUInteger drawableID;
+@end
+
+@protocol KidoMTLDrawableSPI <MTLDrawable>
+- (uint64_t)kidoSurfaceHandle;
+- (uint64_t)kidoDrawableID;
+- (BOOL)kidoMarkScheduledForPresent;
+- (BOOL)kidoHasPresentedHandlers;
+- (void)kidoInvokePresentedHandlersWithTime:(double)presentedTime;
+@end
+
 /* --- Stage G1 Graphics ABI Enums & Structs (verified against macOS SDK) --- */
 
 typedef NS_ENUM(NSUInteger, MTLPixelFormat) {
@@ -1482,6 +1503,35 @@ void KidoMetalResetRegistryForTesting(void);
 - (void)adjustAllocatedSize:(int64_t)delta;
 - (BOOL)supportsBFloat16;
 - (BOOL)kidoSupportsGraphics;
+- (BOOL)kidoSupportsDisplay;
+- (uint64_t)kidoCreateSurfaceWithWidth:(uint32_t)width
+                                height:(uint32_t)height
+                           pixelFormat:(MTLPixelFormat)pixelFormat
+                         drawableCount:(uint32_t)drawableCount
+                       framebufferOnly:(BOOL)framebufferOnly
+                    displaySyncEnabled:(BOOL)displaySync
+                               outInfo:(struct kmtl_surface_info *)outInfo;
+- (void)kidoDestroySurface:(uint64_t)surfaceId;
+- (BOOL)kidoConfigureSurface:(uint64_t)surfaceId
+                       width:(uint32_t)width
+                      height:(uint32_t)height
+                 pixelFormat:(MTLPixelFormat)pixelFormat
+               drawableCount:(uint32_t)drawableCount
+             framebufferOnly:(BOOL)framebufferOnly
+          displaySyncEnabled:(BOOL)displaySync
+                   queryOnly:(BOOL)queryOnly
+                     outInfo:(struct kmtl_surface_info *)outInfo;
+- (id)kidoAcquireDrawableForSurface:(uint64_t)surfaceId
+                    framebufferOnly:(BOOL)framebufferOnly
+                       allowTimeout:(BOOL)allowTimeout
+                            outInfo:(struct kmtl_drawable_info *)outInfo;
+- (BOOL)kidoPresentDrawableForSurface:(uint64_t)surfaceId
+                           drawableId:(uint64_t)drawableId
+                                flags:(uint32_t)flags
+                         targetTimeNs:(uint64_t)targetTimeNs
+                        minDurationNs:(uint64_t)minDurationNs
+                   outPresentedTimeNs:(uint64_t *)outPresentedTimeNs
+                        outStateFlags:(uint32_t *)outStateFlags;
 @end
 
 KMTL_EXPORT
@@ -1621,6 +1671,8 @@ KMTL_EXPORT
     MTLTextureUsage _usage;
     MTLResourceOptions _options;
     BOOL _allowGPUOptimizedContents;
+    BOOL _swapchainOwned;
+    BOOL _framebufferOnly;
     MTLTextureSwizzleChannels _swizzle;
     NSUInteger _parentRelativeLevel;
     NSUInteger _parentRelativeSlice;
@@ -1633,6 +1685,12 @@ KMTL_EXPORT
                         parent:(KidoMTLTexture *)parent
                  relativeLevel:(NSUInteger)relLevel
                  relativeSlice:(NSUInteger)relSlice;
+- (instancetype)initSwapchainTextureWithDevice:(KidoMTLDevice *)device
+                                        handle:(uint64_t)handle
+                                         width:(NSUInteger)width
+                                        height:(NSUInteger)height
+                                   pixelFormat:(MTLPixelFormat)pixelFormat
+                               framebufferOnly:(BOOL)framebufferOnly;
 - (uint64_t)kidoHandle;
 - (NSUInteger)width;
 - (NSUInteger)height;
@@ -1769,6 +1827,8 @@ typedef struct {
     size_t _submittedStepIdx;
     size_t _submittedStreamOff;
     NSMutableArray *_signalEvents;
+    NSMutableArray *_presentOps;
+    BOOL _hasPresentedHandlers;
     MTLCommandBufferHandler *_scheduledHandlers;
     size_t _scheduledCount;
     size_t _scheduledCap;

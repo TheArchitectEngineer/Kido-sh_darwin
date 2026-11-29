@@ -4,7 +4,6 @@
 # Zero-symbol compatibility stub dylibs and umbrella frameworks for macOS
 # binaries that record LC_LOAD_DYLIB dependencies without importing symbols:
 #   - /usr/lib/libdtrace.dylib (Erlang beam.smp)
-#   - /System/Library/Frameworks/QuartzCore.framework (MLX libmlx.dylib)
 #   - /System/Library/Frameworks/Carbon.framework (Erlang beam.smp)
 #   - /System/Library/Frameworks/Cocoa.framework (Erlang beam.smp)
 { stdenv
@@ -59,8 +58,6 @@ stdenv.mkDerivation {
 
     link_stub libdtrace.dylib \
       /usr/lib/libdtrace.dylib 1.0.0 1.0.0
-    link_stub QuartzCore \
-      /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore 1.2.0 1195.14.4
     link_stub Carbon \
       /System/Library/Frameworks/Carbon.framework/Versions/A/Carbon 2.0.0 170.0.0
     link_stub Cocoa \
@@ -75,7 +72,7 @@ stdenv.mkDerivation {
     mkdir -p "$out/usr/lib"
     cp libdtrace.dylib "$out/usr/lib/libdtrace.dylib"
 
-    for fw in QuartzCore Carbon Cocoa; do
+    for fw in Carbon Cocoa; do
       fwdir="$out/System/Library/Frameworks/$fw.framework"
       mkdir -p "$fwdir/Versions/A"
       cp "$fw" "$fwdir/Versions/A/$fw"
@@ -121,7 +118,7 @@ SH
   dontFixup = true;
 
   meta = with lib; {
-    description = "Zero-symbol macOS compatibility stubs (libdtrace, QuartzCore, Carbon, Cocoa)";
+    description = "Zero-symbol macOS compatibility stubs (libdtrace, Carbon, Cocoa)";
     platforms = platforms.unix;
   };
 }

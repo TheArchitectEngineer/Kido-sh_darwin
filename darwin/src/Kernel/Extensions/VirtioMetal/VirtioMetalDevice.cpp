@@ -1005,9 +1005,12 @@ VirtioMetalDevice::submitRPCInline(const struct kmtl_req_hdr *req,
                                req->opcode != KMTL_OP_CREATE_LIBRARY_SOURCE &&
                                req->opcode != KMTL_OP_CREATE_LIBRARY_DATA &&
                                req->opcode != KMTL_OP_CREATE_COMPUTE_PIPELINE &&
+                               req->opcode != KMTL_OP_CREATE_RENDER_PIPELINE &&
                                req->opcode != KMTL_OP_CREATE_FUNCTION &&
                                req->opcode != KMTL_OP_DESTROY_QUEUE &&
-                               req->opcode != KMTL_OP_CLIENT_CLOSE);
+                               req->opcode != KMTL_OP_CLIENT_CLOSE &&
+                               req->opcode != KMTL_OP_ACQUIRE_DRAWABLE &&
+                               req->opcode != KMTL_OP_PRESENT_DRAWABLE);
 
     AbsoluteTime deadline = 0;
     if (allowDeviceTimeout)

@@ -37,6 +37,7 @@
         libsystem = darwin.libSystemArm64Build;
         compat-stubs = darwin.compatStubsArm64eBuild;
         metal = darwin.metalArm64Build;
+        quartzcore = darwin.quartzCoreArm64Build;
         arm64e-tests = darwin.arm64eTestsBuild;
         curl = darwin.curlArm64Build;
         libressl = darwin.libresslArm64eBuild;

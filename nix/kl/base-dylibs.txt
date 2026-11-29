@@ -50,5 +50,6 @@
 /System/Library/Frameworks/Foundation.framework/Versions/A/Foundation
 /System/Library/Frameworks/IOKit.framework/Versions/A/IOKit
 /System/Library/Frameworks/Metal.framework/Versions/A/Metal
+/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore
 /System/Library/Frameworks/Security.framework/Versions/A/Security
 /System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration

@@ -461,15 +461,55 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
         _swizzle = desc.swizzle;
         _parentRelativeLevel = relLevel;
         _parentRelativeSlice = relSlice;
+        _swapchainOwned = NO;
+        _framebufferOnly = NO;
         if (!parent && allocatedSize > 0)
             [_device adjustAllocatedSize:(int64_t)allocatedSize];
     }
     return self;
 }
 
+- (instancetype)initSwapchainTextureWithDevice:(KidoMTLDevice *)device
+                                        handle:(uint64_t)handle
+                                         width:(NSUInteger)width
+                                        height:(NSUInteger)height
+                                   pixelFormat:(MTLPixelFormat)pixelFormat
+                               framebufferOnly:(BOOL)framebufferOnly
+{
+    self = [super init];
+    if (self) {
+        _device = [device retain];
+        _parentTexture = nil;
+        _handle = handle;
+        _allocatedSize = 0;
+        _textureType = MTLTextureType2D;
+        _pixelFormat = pixelFormat;
+        _width = width;
+        _height = height;
+        _depth = 1;
+        _mipmapLevelCount = 1;
+        _sampleCount = 1;
+        _arrayLength = 1;
+        _usage = framebufferOnly
+                     ? MTLTextureUsageRenderTarget
+                     : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        _options = framebufferOnly ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+        _allowGPUOptimizedContents = YES;
+        _swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,
+                                                 MTLTextureSwizzleGreen,
+                                                 MTLTextureSwizzleBlue,
+                                                 MTLTextureSwizzleAlpha);
+        _parentRelativeLevel = 0;
+        _parentRelativeSlice = 0;
+        _swapchainOwned = YES;
+        _framebufferOnly = framebufferOnly;
+    }
+    return self;
+}
+
 - (void)dealloc
 {
-    if (_device && _handle != 0) {
+    if (!_swapchainOwned && _device && _handle != 0) {
         struct kmtl_req_hdr req;
         struct kmtl_resp_hdr resp;
         memset(&req, 0, sizeof(req));
@@ -505,7 +545,7 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
 - (NSUInteger)arrayLength { return _arrayLength; }
 - (MTLTextureUsage)usage { return _usage; }
 - (BOOL)allowGPUOptimizedContents { return _allowGPUOptimizedContents; }
-- (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)isFramebufferOnly { return _framebufferOnly; }
 - (BOOL)isShareable { return NO; }
 - (BOOL)isSparse { return NO; }
 - (BOOL)isAliasable { return NO; }

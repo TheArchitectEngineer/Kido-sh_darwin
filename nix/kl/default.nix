@@ -126,6 +126,7 @@ let
         libcxxabiDylib = darwin.libcxxabiDylibArm64Build;
         foundation = darwin.foundationArm64Build;
         metal = darwin.metalArm64Build;
+        quartzcore = darwin.quartzCoreArm64Build;
         security = darwin.securityArm64Build;
         systemConfiguration = darwin.systemConfigurationArm64Build;
         coreServices = darwin.coreServicesArm64Build;

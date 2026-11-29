@@ -30,6 +30,7 @@ let
     libcxxDylibSource
     metalSource
     objcSource
+    quartzCoreSource
     securitySource
     swVersSource
     symptomReporterSource
@@ -248,6 +249,13 @@ let
     corefoundation = coreFoundationArm64Build;
     foundation = foundationArm64Build;
     iokit = iokitArm64Build;
+  };
+  quartzCoreArm64Build = mkArm64Build ./apple/quartzcore.nix {
+    src = quartzCoreSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    metal = metalArm64Build;
   };
   xcselectArm64eBuild = mkArm64Build ./apple/xcselect.nix {
     src = xcselectSource;
@@ -572,6 +580,7 @@ in
     metalArm64Build
     ncursesDylibArm64Build
     nghttp2Arm64eBuild
+    quartzCoreArm64Build
     securityArm64Build
     sqliteDylibArm64eBuild
     splitBaseSystemArm64VirtMinimalRelease

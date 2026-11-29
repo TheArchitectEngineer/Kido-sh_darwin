@@ -24,6 +24,7 @@ let
     metalArm64Build
     ncursesDylibArm64Build
     nghttp2Arm64eBuild
+    quartzCoreArm64Build
     securityArm64Build
     sqliteDylibArm64eBuild
     splitBaseSystemArm64VirtMinimalRelease
@@ -145,7 +146,7 @@ EOF
     baseSystem = containerBaseSystemArm64;
     extraPackages = [
       zshArm64Build iconvArm64eBuild toyboxArm64Build
-      securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build
+      securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build quartzCoreArm64Build
       libzDylibArm64Build libbz2DylibArm64eBuild liblzmaDylibArm64eBuild libutilArm64eBuild
       xcselectArm64eBuild swVersArm64Build
       ncursesDylibArm64Build libeditArm64Build curlArm64Build

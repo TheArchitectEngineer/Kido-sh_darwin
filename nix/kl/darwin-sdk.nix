@@ -25,6 +25,7 @@
 , libcxxabiDylib
 , foundation
 , metal
+, quartzcore
 , security
 , systemConfiguration
 , coreServices
@@ -147,9 +148,11 @@ stdenvNoCC.mkDerivation {
     cp -RL "${systemConfiguration}/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/Headers/." \
       "$SDK_ROOT/System/Library/Frameworks/SystemConfiguration.framework/Headers/"
 
-    #    - Metal.framework (clean-room Apache-2.0 header)
+    #    - Metal.framework (clean-room Apache-2.0 headers)
     mkdir -p "$SDK_ROOT/System/Library/Frameworks/Metal.framework/Headers"
-    cp "${./darwin-sdk}/Metal/Metal.h" "$SDK_ROOT/System/Library/Frameworks/Metal.framework/Headers/Metal.h"
+    for h in Metal.h MTLDrawable.h; do
+      cp "${./darwin-sdk}/Metal/$h" "$SDK_ROOT/System/Library/Frameworks/Metal.framework/Headers/$h"
+    done
 
     #    - Accelerate.framework (clean-room Apache-2.0 headers + vecLib subframework layout)
     acc_fw="$SDK_ROOT/System/Library/Frameworks/Accelerate.framework"
@@ -163,8 +166,14 @@ stdenvNoCC.mkDerivation {
     done
     cp "${./darwin-sdk}/Accelerate/bnns.h" "$acc_fw/Frameworks/vecLib.framework/Headers/BNNS/bnns.h"
 
-    #    - Minimal clean-room umbrella frameworks (QuartzCore, Carbon, Cocoa)
-    for fw in QuartzCore Carbon Cocoa; do
+    #    - QuartzCore.framework (clean-room Apache-2.0 headers: CABase, CALayer, CAMetalLayer)
+    mkdir -p "$SDK_ROOT/System/Library/Frameworks/QuartzCore.framework/Headers"
+    for h in QuartzCore.h CABase.h CALayer.h CAMetalLayer.h; do
+      cp "${./darwin-sdk}/QuartzCore/$h" "$SDK_ROOT/System/Library/Frameworks/QuartzCore.framework/Headers/$h"
+    done
+
+    #    - Minimal clean-room umbrella frameworks (Carbon, Cocoa)
+    for fw in Carbon Cocoa; do
       mkdir -p "$SDK_ROOT/System/Library/Frameworks/$fw.framework/Headers"
       cp "${./darwin-sdk}/$fw/$fw.h" "$SDK_ROOT/System/Library/Frameworks/$fw.framework/Headers/$fw.h"
     done
@@ -174,6 +183,7 @@ stdenvNoCC.mkDerivation {
     "${python3}/bin/python3" - "$SDK_ROOT" "${t}-nm" \
       "${klAccelerate.dev}/share/accelerate/Accelerate.exports" \
       "${metal}/System/Library/Frameworks/Metal.framework/Versions/A/Metal" \
+      "${quartzcore}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
       "${foundation}/usr/lib/libFoundation.dylib" \
       "${libobjc}/usr/lib/libobjc.A.dylib" \
       "${libz}/usr/lib/libz.1.dylib" \
@@ -204,7 +214,7 @@ sdk = sys.argv[1]
 nm_bin = sys.argv[2]
 acc_exports = sys.argv[3]
 (
-    metal_bin, found_bin, objc_bin,
+    metal_bin, quartzcore_bin, found_bin, objc_bin,
     libz_bin, libbz2_bin, liblzma_bin, libiconv_bin, libcharset_bin,
     expat_bin, sqlite_bin, libedit_bin, ncurses_bin,
     crypto_bin, ssl_bin, tls_bin, curl_bin, nghttp2_bin,
@@ -315,11 +325,12 @@ emit_tbd(
 )
 emit_tbd(f"{sdk}/usr/lib/libFoundation.tbd", "/usr/lib/libFoundation.dylib", "1", "1", found_syms)
 
-# Minimal umbrella framework TBDs (QuartzCore, Carbon, Cocoa)
+# QuartzCore.framework TBD + minimal umbrella framework TBDs (Carbon, Cocoa)
 emit_tbd(
     f"{sdk}/System/Library/Frameworks/QuartzCore.framework/QuartzCore.tbd",
     "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
-    "1", "1", ["_CACurrentMediaTime"],
+    "1195.14.4", "1.2",
+    read_nm_syms(quartzcore_bin),
 )
 emit_reexport_tbd(
     f"{sdk}/System/Library/Frameworks/Carbon.framework/Carbon.tbd",
@@ -726,17 +737,22 @@ EOF
     cat > "$TMPDIR/sdk-test/test_objc.m" <<'EOF'
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        return dev ? 0 : 1;
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = dev;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        double t = CACurrentMediaTime();
+        return (dev && layer && t >= 0.0) ? 0 : 1;
     }
 }
 EOF
     "${t}-clang" -arch ${arch} -isysroot "$SDK_ROOT" \
       -fuse-ld="${nativeLd}/bin/ld" \
       -Wl,-platform_version,macos,26.5,26.5 \
-      "$TMPDIR/sdk-test/test_objc.m" -framework Metal -framework Foundation -lobjc \
+      "$TMPDIR/sdk-test/test_objc.m" -framework Metal -framework QuartzCore -framework Foundation -lobjc \
       -o "$TMPDIR/sdk-test/test_objc"
 
     # Verify shims work cleanly under POSIX sh.

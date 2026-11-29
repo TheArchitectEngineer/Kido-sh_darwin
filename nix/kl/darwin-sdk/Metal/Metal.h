@@ -10,6 +10,7 @@
 
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
+#import <Metal/MTLDrawable.h>
 #endif
 #include <dispatch/dispatch.h>
 #include <stdint.h>
@@ -903,6 +904,7 @@ extern void MTLRemoveDeviceObserver(id observer);
 @property (readonly) NSUInteger arrayLength;
 @property (readonly) MTLTextureUsage usage;
 @property (readonly) BOOL allowGPUOptimizedContents;
+@property (readonly, getter=isFramebufferOnly) BOOL framebufferOnly;
 @property (readonly) MTLTextureSwizzleChannels swizzle;
 @property (readonly) id<MTLTexture> parentTexture;
 @property (readonly) NSUInteger parentRelativeLevel;
@@ -1056,7 +1058,11 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (void)commit;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block;
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block;
+- (void)presentDrawable:(id<MTLDrawable>)drawable;
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime;
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration;
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder;
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder;
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor;
@@ -1076,6 +1082,9 @@ extern void MTLRemoveDeviceObserver(id observer);
 @property (readonly) uint64_t registryID;
 @property (readonly) MTLSize maxThreadsPerThreadgroup;
 @property (readonly) BOOL hasUnifiedMemory;
+@property (readonly, getter=isHeadless) BOOL headless;
+@property (readonly, getter=isLowPower) BOOL lowPower;
+@property (readonly, getter=isRemovable) BOOL removable;
 @property (readonly) uint64_t recommendedMaxWorkingSetSize;
 @property (readonly) uint64_t maxBufferLength;
 @property (readonly) uint64_t currentAllocatedSize;

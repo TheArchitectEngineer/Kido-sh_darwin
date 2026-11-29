@@ -208,6 +208,10 @@ let
   metalSource = sourceWith "kido-metal-source" [
     "src/Frameworks/Metal"
   ];
+  quartzCoreSource = sourceWith "kido-quartzcore-source" [
+    "src/Frameworks/QuartzCore"
+    "src/Frameworks/Metal/kmtl_proto.h"
+  ];
   xcselectSource = sourceWith "kido-xcselect-source" [
     "src/Libraries/xcselect"
   ];
@@ -227,6 +231,7 @@ in {
     libcxxDylibSource
     metalSource
     objcSource
+    quartzCoreSource
     securitySource
     swVersSource
     symptomReporterSource

@@ -36,6 +36,7 @@ validateOpcodePayloadBounds(uint32_t opcode, uint32_t inLen, uint32_t outCap)
     case KMTL_OP_DESTROY_SAMPLER:
     case KMTL_OP_DESTROY_DEPTH_STENCIL:
     case KMTL_OP_DESTROY_RENDER_PIPELINE:
+    case KMTL_OP_DESTROY_SURFACE:
         return inLen == 0 && outCap == 0;
     case KMTL_OP_CREATE_LIBRARY_SOURCE:
     case KMTL_OP_CREATE_LIBRARY_DATA:
@@ -47,12 +48,18 @@ validateOpcodePayloadBounds(uint32_t opcode, uint32_t inLen, uint32_t outCap)
     case KMTL_OP_COMMIT_COMMAND_BUFFER:
         return inLen <= KMTL_MAX_CMD_PAYLOAD && outCap <= kMaxErrorOutBytes;
     case KMTL_OP_WAIT_QUEUE:
+    case KMTL_OP_ACQUIRE_DRAWABLE:
         return inLen == 0 && outCap <= kMaxErrorOutBytes;
     case KMTL_OP_CREATE_TEXTURE:
     case KMTL_OP_CREATE_SAMPLER:
     case KMTL_OP_CREATE_DEPTH_STENCIL:
     case KMTL_OP_CREATE_RENDER_PIPELINE:
         return inLen > 0 && inLen <= kMaxDescriptorReqBytes && outCap <= kMaxErrorOutBytes;
+    case KMTL_OP_CREATE_SURFACE:
+    case KMTL_OP_CONFIGURE_SURFACE:
+        return inLen == sizeof(struct kmtl_surface_desc) && outCap <= kMaxErrorOutBytes;
+    case KMTL_OP_PRESENT_DRAWABLE:
+        return inLen == sizeof(struct kmtl_present_req) && outCap <= kMaxErrorOutBytes;
     case KMTL_OP_TEXTURE_REPLACE_REGION:
         return inLen >= sizeof(struct kmtl_tex_region_req) &&
                inLen <= KMTL_MAX_IN_PAYLOAD &&

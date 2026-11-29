@@ -1637,8 +1637,9 @@ MTLRemoveDeviceObserver(id observer)
 - (BOOL)hasUnifiedMemory { return (_info.flags & KMTL_FEAT_UNIFIED_MEMORY) != 0; }
 - (BOOL)supportsBFloat16 { return (_info.flags & KMTL_FEAT_BFLOAT16) != 0; }
 - (BOOL)kidoSupportsGraphics { return (_info.flags & KMTL_FEAT_GRAPHICS) != 0; }
+- (BOOL)kidoSupportsDisplay { return (_info.flags & KMTL_FEAT_DISPLAY) != 0; }
 - (BOOL)isLowPower { return NO; }
-- (BOOL)isHeadless { return YES; }
+- (BOOL)isHeadless { return (_info.flags & KMTL_FEAT_DISPLAY) == 0; }
 - (BOOL)isRemovable { return (_slotFlags & KMTL_SLOT_FLAG_REMOVABLE) != 0; }
 - (MTLDeviceLocation)location
 {
@@ -2461,6 +2462,228 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     if (error)
         *error = nil;
     return [[KidoMTLResidencySet alloc] initWithDevice:self descriptor:desc];
+}
+
+/* --- Stage G2 Display Surface SPI (for QuartzCore.framework CAMetalLayer) --- */
+
+- (uint64_t)kidoCreateSurfaceWithWidth:(uint32_t)width
+                                height:(uint32_t)height
+                           pixelFormat:(MTLPixelFormat)pixelFormat
+                         drawableCount:(uint32_t)drawableCount
+                       framebufferOnly:(BOOL)framebufferOnly
+                    displaySyncEnabled:(BOOL)displaySync
+                               outInfo:(struct kmtl_surface_info *)outInfo
+{
+    if (![self kidoSupportsDisplay])
+        return 0;
+
+    struct kmtl_surface_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.width = width;
+    desc.height = height;
+    desc.pixel_format = (uint32_t)pixelFormat;
+    desc.drawable_count = drawableCount;
+    if (framebufferOnly)
+        desc.flags |= KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY;
+    if (displaySync)
+        desc.flags |= KMTL_SURFACE_FLAG_DISPLAY_SYNC;
+
+    struct kmtl_surface_info info;
+    memset(&info, 0, sizeof(info));
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_CREATE_SURFACE;
+
+    kern_return_t kr = [self rpc:&req
+                           inBuf:&desc
+                           inLen:(uint32_t)sizeof(desc)
+                            resp:&resp
+                          outBuf:&info
+                          outCap:(uint32_t)sizeof(info)];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0)
+        return 0;
+
+    if (outInfo) {
+        if (resp.extra_len >= sizeof(info)) {
+            *outInfo = info;
+        } else {
+            memset(outInfo, 0, sizeof(*outInfo));
+            outInfo->width = (uint32_t)(resp.arg0 & 0xFFFFFFFFULL);
+            outInfo->height = (uint32_t)(resp.arg0 >> 32);
+            outInfo->scale_milli = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
+            outInfo->state_flags = (uint32_t)(resp.arg1 >> 32);
+            outInfo->pixel_format = desc.pixel_format;
+            outInfo->drawable_count = drawableCount ? drawableCount : 3u;
+        }
+    }
+    return resp.handle;
+}
+
+- (void)kidoDestroySurface:(uint64_t)surfaceId
+{
+    if (surfaceId == 0 || ![self kidoSupportsDisplay])
+        return;
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_DESTROY_SURFACE;
+    req.handle = surfaceId;
+    [self rpc:&req inBuf:NULL inLen:0 resp:&resp outBuf:NULL outCap:0];
+}
+
+- (BOOL)kidoConfigureSurface:(uint64_t)surfaceId
+                       width:(uint32_t)width
+                      height:(uint32_t)height
+                 pixelFormat:(MTLPixelFormat)pixelFormat
+               drawableCount:(uint32_t)drawableCount
+             framebufferOnly:(BOOL)framebufferOnly
+          displaySyncEnabled:(BOOL)displaySync
+                   queryOnly:(BOOL)queryOnly
+                     outInfo:(struct kmtl_surface_info *)outInfo
+{
+    if (surfaceId == 0 || ![self kidoSupportsDisplay])
+        return NO;
+
+    struct kmtl_surface_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.width = width;
+    desc.height = height;
+    desc.pixel_format = (uint32_t)pixelFormat;
+    desc.drawable_count = drawableCount;
+    if (framebufferOnly)
+        desc.flags |= KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY;
+    if (displaySync)
+        desc.flags |= KMTL_SURFACE_FLAG_DISPLAY_SYNC;
+    if (queryOnly)
+        desc.flags |= KMTL_SURFACE_FLAG_QUERY_ONLY;
+
+    struct kmtl_surface_info info;
+    memset(&info, 0, sizeof(info));
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_CONFIGURE_SURFACE;
+    req.handle = surfaceId;
+
+    kern_return_t kr = [self rpc:&req
+                           inBuf:&desc
+                           inLen:(uint32_t)sizeof(desc)
+                            resp:&resp
+                          outBuf:&info
+                          outCap:(uint32_t)sizeof(info)];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK)
+        return NO;
+
+    if (outInfo) {
+        if (resp.extra_len >= sizeof(info)) {
+            *outInfo = info;
+        } else {
+            memset(outInfo, 0, sizeof(*outInfo));
+            outInfo->width = (uint32_t)(resp.arg0 & 0xFFFFFFFFULL);
+            outInfo->height = (uint32_t)(resp.arg0 >> 32);
+            outInfo->scale_milli = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
+            outInfo->state_flags = (uint32_t)(resp.arg1 >> 32);
+            outInfo->pixel_format = desc.pixel_format;
+            outInfo->drawable_count = drawableCount ? drawableCount : 3u;
+        }
+    }
+    return YES;
+}
+
+- (id)kidoAcquireDrawableForSurface:(uint64_t)surfaceId
+                    framebufferOnly:(BOOL)framebufferOnly
+                       allowTimeout:(BOOL)allowTimeout
+                            outInfo:(struct kmtl_drawable_info *)outInfo
+{
+    if (surfaceId == 0 || ![self kidoSupportsDisplay])
+        return nil;
+
+    struct kmtl_drawable_info dinfo;
+    memset(&dinfo, 0, sizeof(dinfo));
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_ACQUIRE_DRAWABLE;
+    req.handle = surfaceId;
+    req.arg0 = allowTimeout ? KMTL_SURFACE_FLAG_ALLOW_TIMEOUT : 0;
+
+    kern_return_t kr = [self rpc:&req
+                           inBuf:NULL
+                           inLen:0
+                            resp:&resp
+                          outBuf:&dinfo
+                          outCap:(uint32_t)sizeof(dinfo)];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0 || resp.arg0 == 0)
+        return nil;
+
+    if (resp.extra_len < sizeof(dinfo)) {
+        dinfo.drawable_id = resp.handle;
+        dinfo.texture_handle = resp.arg0;
+        dinfo.width = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
+        dinfo.height = (uint32_t)(resp.arg1 >> 32);
+        dinfo.pixel_format = (uint32_t)MTLPixelFormatBGRA8Unorm;
+        dinfo.state_flags = 0;
+    }
+    if (outInfo)
+        *outInfo = dinfo;
+
+    KidoMTLTexture *tex = [[KidoMTLTexture alloc] initSwapchainTextureWithDevice:self
+                                                                          handle:dinfo.texture_handle
+                                                                           width:dinfo.width
+                                                                          height:dinfo.height
+                                                                     pixelFormat:(MTLPixelFormat)dinfo.pixel_format
+                                                                 framebufferOnly:framebufferOnly];
+    return [tex autorelease];
+}
+
+- (BOOL)kidoPresentDrawableForSurface:(uint64_t)surfaceId
+                           drawableId:(uint64_t)drawableId
+                                flags:(uint32_t)flags
+                         targetTimeNs:(uint64_t)targetTimeNs
+                        minDurationNs:(uint64_t)minDurationNs
+                   outPresentedTimeNs:(uint64_t *)outPresentedTimeNs
+                        outStateFlags:(uint32_t *)outStateFlags
+{
+    if (surfaceId == 0 || drawableId == 0 || ![self kidoSupportsDisplay])
+        return NO;
+
+    struct kmtl_present_req pr;
+    memset(&pr, 0, sizeof(pr));
+    pr.drawable_id = drawableId;
+    pr.flags = flags;
+    pr.target_time_ns = targetTimeNs;
+    pr.min_duration_ns = minDurationNs;
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_PRESENT_DRAWABLE;
+    req.handle = surfaceId;
+
+    kern_return_t kr = [self rpc:&req
+                           inBuf:&pr
+                           inLen:(uint32_t)sizeof(pr)
+                            resp:&resp
+                          outBuf:NULL
+                          outCap:0];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK)
+        return NO;
+
+    if (outPresentedTimeNs)
+        *outPresentedTimeNs = resp.arg0;
+    if (outStateFlags)
+        *outStateFlags = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
+    return YES;
 }
 
 @end
